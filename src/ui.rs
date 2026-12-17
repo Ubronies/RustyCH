@@ -32,6 +32,11 @@ static BRIDGE_UPDATING: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Default)]
 struct GuardInfo { known: bool, on: bool, udp: bool, verified: Option<bool>, stale: bool, busy: bool, msg: String, desktop: guard::Policy }
 
+impl GuardInfo {
+    /// Защита в порядке (или ещё не проверена — не пугаем).
+    fn ok(&self) -> bool { !self.known || (self.on && self.verified != Some(false) && !self.stale) }
+}
+
 #[derive(Clone, Default)]
 struct ToolsInfo { scanned: bool, desktop: u64, code: u64, chats: u64, running: bool, wipe_busy: bool, wipe_msg: String, archive_busy: bool, archive_msg: String }
 
@@ -177,7 +182,7 @@ fn ago(s: u64) -> String {
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 fn strings(v: &[&str]) -> ModelRc<SharedString> { model(v.iter().map(|s| SharedString::from(*s)).collect()) }
 
-fn proxies_now() -> Vec<Upstream> { config::load().proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect() }
+fn proxies_now() -> Vec<Upstream> { config::load().upstreams() }
 
 /// Раз в секунду: снимок моста, значок трея, окно (если видно), мост и обновления по расписанию.
 fn tick() {
@@ -194,7 +199,7 @@ fn tick() {
     let s = config::load();
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = envvar::ours(s.port);
-    let guard_ok = !g.known || (g.on && g.verified != Some(false) && !g.stale);
+    let guard_ok = g.ok();
     let st = status(sn.as_ref(), s.proxies.len(), guard_ok, env_ok);
     let icon = match st.level { 0 => State::Good, 2 => State::Bad, _ => State::Warn };
     if LAST_ICON.with(|l| l.replace(Some(icon))) != Some(icon) {
@@ -212,14 +217,14 @@ fn fill(w: &MainWindow) { fill_with(w, &config::load()) }
 fn fill_with(w: &MainWindow, s: &config::Settings) {
     let a = w.global::<App>();
     let sn = snap();
-    let urls: Vec<Upstream> = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect();
+    let urls = s.upstreams();
     // снимок моста относится к этим прокси, только если список совпал (после правки мост перечитает настройки)
     let live: Vec<Option<&crate::core::ProxySnap>> = urls.iter().enumerate().map(|(i, u)| {
         sn.as_ref().and_then(|x| x.proxies.get(i)).filter(|p| p.label == u.label())
     }).collect();
     let g = GUARD.with(|g| g.borrow().clone());
     let env_on = envvar::ours(s.port);
-    let guard_ok = !g.known || (g.on && g.verified != Some(false) && !g.stale);
+    let guard_ok = g.ok();
     let st = status(sn.as_ref(), urls.len(), guard_ok, env_on);
 
     a.set_level(st.level);
@@ -272,7 +277,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_guard_state(match (g.known, g.on, g.verified) {
         (false, _, _) => "Проверяю…",
         (_, false, _) => "Выключено. Программа, которой не указали прокси, уйдёт к Anthropic с настоящего IP.",
-        (_, true, Some(false)) => "Правило стоит, но прямое соединение прошло. Похоже, мешает другой брандмауэр или антивирус.",
+        (_, true, Some(false)) => "Правило стоит, но прямое соединение прошло. Похоже, мешает другой брандмауэр или антивирус. Повторно проверю, когда защиту включат заново.",
         (_, true, Some(true)) => "Включено и проверено: прямое соединение с Anthropic не проходит.",
         (_, true, None) => "Включено.",
     }.into());
@@ -443,10 +448,13 @@ fn maybe_update_bridge() {
 // ─── фон ─────────────────────────────────────────────────────────
 
 fn refresh_guard() {
-    std::thread::spawn(|| {
+    // прямое соединение уже раз прошло — не повторяем: каждая проверка уходила бы к Anthropic с настоящего IP.
+    // Снова проверим после включения защиты (on_guard сбрасывает) или перезапуска окна.
+    let failed = GUARD.with(|g| g.borrow().verified == Some(false));
+    std::thread::spawn(move || {
         let on = guard::exists(guard::RULE_NET);
         let udp = guard::exists(guard::RULE_UDP);
-        let verified = guard::verified();
+        let verified = if failed && on { Some(false) } else { guard::verified() };
         let exe = claude_app::exe();
         let s = config::load();
         let desktop = guard::policy();
@@ -562,7 +570,7 @@ fn wire(w: &MainWindow) {
                 if wipe::running().desktop_running { tray::toast("Перезапустите Claude Desktop", "Тогда он пойдёт через мост по новым настройкам"); }
             }
             later(move || {
-                GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = false; g.msg = r.err().unwrap_or_default(); });
+                GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = false; g.verified = None; g.msg = r.err().unwrap_or_default(); });
                 refresh_guard();
             });
         });

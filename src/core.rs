@@ -59,7 +59,7 @@ static CORE: OnceLock<Arc<Core>> = OnceLock::new();
 pub fn core() -> &'static Arc<Core> { CORE.get().expect("core::init не вызван") }
 
 pub fn init(s: Settings) -> &'static Arc<Core> {
-    let proxies = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).map(Proxy::new).collect();
+    let proxies = s.upstreams().into_iter().map(Proxy::new).collect();
     CORE.get_or_init(|| Arc::new(Core::new(s, proxies)))
 }
 
@@ -168,8 +168,12 @@ impl Core {
 
     /// Перечитать настройки (их поменяло окно): прокси, режим, порт. Проверки знакомых прокси не теряем.
     pub fn reload(&self) {
-        let s = config::load();
-        let ups: Vec<Upstream> = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect();
+        // файл не открылся — остаёмся на прежних: чистые настройки оставили бы Claude без прокси
+        let s = match config::try_load() {
+            Ok(s) => s,
+            Err(e) => { journal::add(Level::Bad, format!("Настройки не прочитались ({e}), мост работает на прежних")); return; }
+        };
+        let ups = s.upstreams();
         let old = lock(&self.proxies).clone();
         let changed = old.iter().map(|p| &p.up).ne(ups.iter());
         let new = ups.into_iter().map(|u| old.iter().find(|p| p.up == u).cloned().unwrap_or_else(|| Proxy::new(u))).collect();

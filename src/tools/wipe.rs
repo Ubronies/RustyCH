@@ -1282,7 +1282,7 @@ fn is_npm_cli(p: &sysinfo::Process) -> bool {
 
 #[cfg(target_os = "windows")]
 fn processes(env: &Env) -> Procs {
-    let desktop_exe = crate::claude_app::detect().map(|i| i.exe_path.to_lowercase());
+    let desktop_exe = crate::claude_app::exe().map(|e| e.to_lowercase());
     let mut data: Vec<String> = env.desktop_dirs.iter().map(|d| d.to_string_lossy().to_lowercase()).collect();
     // Claude Code и сервер удалённых сессий, которые запускает Desktop
     // (~/.claude/remote) - тоже его помощники: на Маке они там живут.

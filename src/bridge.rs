@@ -75,7 +75,8 @@ async fn bind(port: u16) -> Result<TcpListener, String> {
 
 async fn accept(l: TcpListener, desktop: bool) {
     loop {
-        let Ok((s, _)) = l.accept().await else { continue };
+        // ошибка accept (кончились сокеты) — пауза, иначе цикл займёт ядро целиком
+        let Ok((s, _)) = l.accept().await else { tokio::time::sleep(std::time::Duration::from_millis(100)).await; continue };
         tokio::spawn(handle(s, desktop));
     }
 }

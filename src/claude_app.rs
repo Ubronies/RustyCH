@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 
 pub const NO_WINDOW: u32 = 0x0800_0000;
 
-pub struct Installation { pub exe_path: String }
-
 static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
 
 /// Claude.exe: пакет Store (Get-AppxPackage; старое имя пакета «Claude», новое «AnthropicPBC.Claude»),
@@ -36,19 +34,25 @@ fn find() -> Option<String> {
         }
     }
     let local = dirs::data_local_dir()?;
+    // установщик Squirrel: в корне AnthropicClaude лежит только заглушка-запускалка, по сети ходит
+    // AnthropicClaude\app-x.y.z\Claude.exe — правило UDP должно стоять на нём (новейшем)
+    let squirrel = local.join("AnthropicClaude");
+    let apps: Vec<String> = std::fs::read_dir(&squirrel).into_iter().flatten().flatten()
+        .filter(|e| e.path().join("Claude.exe").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    if let Some(app) = newest_app(&apps) { return Some(squirrel.join(app).join("Claude.exe").to_string_lossy().into_owned()); }
     for rel in ["AnthropicClaude\\Claude.exe", "Programs\\Claude\\Claude.exe", "Claude\\Claude.exe"] {
         let p = local.join(rel);
         if p.is_file() { return Some(p.to_string_lossy().into_owned()); }
     }
-    // установщик Squirrel: AnthropicClaude\app-x.y.z\Claude.exe — новейшая
-    let mut v: Vec<PathBuf> = std::fs::read_dir(local.join("AnthropicClaude")).ok()?.flatten()
-        .map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("app-")) && p.join("Claude.exe").is_file()).collect();
-    v.sort();
-    v.pop().map(|p| p.join("Claude.exe").to_string_lossy().into_owned())
+    None
 }
 
-/// Для очистки: где Claude Desktop (сравнивается с путями процессов).
-pub fn detect() -> Option<Installation> { exe().map(|exe_path| Installation { exe_path }) }
+/// Новейшая папка `app-x.y.z` по номеру версии (строкой «app-1.10» оказалась бы раньше «app-1.9»).
+fn newest_app(names: &[String]) -> Option<&str> {
+    names.iter().filter_map(|n| Some((crate::update::parse_version(n.strip_prefix("app-")?)?, n.as_str())))
+        .max().map(|(_, n)| n)
+}
 
 /// Попросить закрыться, как при выключении Windows (WM_QUERYENDSESSION → WM_ENDSESSION).
 /// Логика — из Clod Helper (win.rs, MIT). false — отказался или завис.
@@ -80,4 +84,14 @@ pub fn end_session(pids: &[u32]) -> bool {
         unsafe { SendMessageTimeoutW(w, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP as isize, SMTO_ABORTIFHUNG, 5000, &mut answer) };
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn newest_squirrel_app_by_version() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::newest_app(&v(&["app-1.9.0", "app-1.10.2", "packages", "app-1.10.0"])), Some("app-1.10.2"));
+        assert_eq!(super::newest_app(&v(&["packages"])), None);
+    }
 }

@@ -34,12 +34,6 @@ pub fn is_installed() -> bool { std::env::current_exe().is_ok_and(|e| same(&e, &
 /// Сборка разработчика (target\debug|release) — её не ставим.
 pub fn is_dev_build() -> bool { std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase().contains(r"\target\")) }
 
-/// «0.2.0» новее «0.1.9». Нечисловое — не новее.
-fn is_newer(a: &str, b: &str) -> bool {
-    let v = |s: &str| s.trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
-    matches!((v(a), v(b)), (Some(a), Some(b)) if a > b)
-}
-
 fn shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<(), String> {
     let script = format!(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; $s.Arguments = {}; \
@@ -97,7 +91,7 @@ enum Start { Here, Install, RunInstalled }
 fn on_start(here: bool, dev: bool, installed: Option<&str>, ours: &str) -> Start {
     match installed {
         _ if here || dev => Start::Here,
-        Some(v) if is_newer(v, ours) => Start::RunInstalled,
+        Some(v) if crate::update::is_newer(v, ours) => Start::RunInstalled,
         _ => Start::Install,
     }
 }
@@ -206,7 +200,6 @@ mod tests {
         assert_eq!(on_start(false, false, Some("0.1.0"), "0.2.0"), Start::Install);
         // старая скачанная копия не откатывает установленную
         assert_eq!(on_start(false, false, Some("0.3.0"), "0.2.0"), Start::RunInstalled);
-        assert!(is_newer("0.10.0", "0.9.1") && !is_newer("x", "0.1.0"));
     }
 
     #[test]

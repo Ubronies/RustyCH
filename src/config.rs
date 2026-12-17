@@ -51,6 +51,11 @@ impl Settings {
     /// Строки прокси в открытом виде; битые (чужой ПК, другой пользователь) пропускаются.
     pub fn proxy_urls(&self) -> Vec<String> { self.proxies.iter().filter_map(|s| unseal(s)).collect() }
 
+    /// Прокси, разобранные из строк; неразборчивые пропускаются.
+    pub fn upstreams(&self) -> Vec<crate::upstream::Upstream> {
+        self.proxy_urls().iter().filter_map(|u| crate::upstream::Upstream::parse(u).ok()).collect()
+    }
+
     pub fn set_proxy_urls(&mut self, urls: &[String]) { self.proxies = urls.iter().map(|u| seal(u)).collect(); }
 }
 
@@ -60,7 +65,10 @@ pub fn dir() -> PathBuf {
 
 fn path() -> PathBuf { dir().join("settings.json") }
 
-pub fn load() -> Settings { read_noted(&path()).unwrap_or_else(|_| Settings::fresh()) }
+pub fn load() -> Settings { try_load().unwrap_or_else(|_| Settings::fresh()) }
+
+/// Err — файл есть, но не прочитался (занят): тот, кто уже работает, пусть держит прежние настройки.
+pub fn try_load() -> Result<Settings, String> { read_noted(&path()) }
 
 fn read_noted(p: &std::path::Path) -> Result<Settings, String> {
     let (s, note) = read(p)?;
