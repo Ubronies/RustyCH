@@ -232,27 +232,6 @@ fn windows_is_tunnel(name: &str, description: &str, if_type: u32) -> bool {
     matches!(if_type, 53 | 131) || TUNNEL_HINTS.iter().any(|k| text.contains(k))
 }
 
-#[cfg(target_os = "macos")]
-mod backend {
-    use super::DefaultRoute;
-
-    extern "C" {
-        fn if_nametoindex(name: *const std::os::raw::c_char) -> std::os::raw::c_uint;
-    }
-
-    fn index_of(name: &str) -> u32 {
-        let Ok(c) = std::ffi::CString::new(name) else { return 0 };
-        // SAFETY: строка с нулём на конце живёт до конца вызова.
-        unsafe { if_nametoindex(c.as_ptr()) }
-    }
-
-    pub fn default_routes() -> Vec<DefaultRoute> {
-        let Ok(out) = std::process::Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]).output() else {
-            return Vec::new();
-        };
-        super::parse_netstat(&String::from_utf8_lossy(&out.stdout), index_of)
-    }
-}
 
 #[cfg(target_os = "windows")]
 mod backend {
@@ -400,12 +379,6 @@ mod backend {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-mod backend {
-    pub fn default_routes() -> Vec<super::DefaultRoute> {
-        Vec::new()
-    }
-}
 
 #[cfg(test)]
 mod tests {

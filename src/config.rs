@@ -60,17 +60,49 @@ pub fn dir() -> PathBuf {
 
 fn path() -> PathBuf { dir().join("settings.json") }
 
-pub fn load() -> Settings {
-    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(Settings::fresh)
+pub fn load() -> Settings { read_noted(&path()).unwrap_or_else(|_| Settings::fresh()) }
+
+fn read_noted(p: &std::path::Path) -> Result<Settings, String> {
+    let (s, note) = read(p)?;
+    if let Some(n) = note { crate::journal::add(crate::journal::Level::Bad, n); }
+    Ok(s)
+}
+
+/// Настройки с диска. Нет файла — свежие. Битый (правили руками, другая версия) — отложить в
+/// `settings.json.bad-<время>` и начать со свежих, как Clod Helper: прокси останутся в отложенном.
+/// Err — файл есть, но не прочитался (занят): тогда ничего не сохраняем поверх.
+/// Вторым — запись для журнала, если файл пришлось отложить.
+fn read(p: &std::path::Path) -> Result<(Settings, Option<String>), String> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Settings::fresh(), None)),
+        Err(e) => return Err(e.to_string()),
+    };
+    match serde_json::from_str(&text) {
+        Ok(s) => Ok((s, None)),
+        Err(e) => {
+            let bad = p.with_extension(format!("json.bad-{}", crate::core::unix_now()));
+            std::fs::rename(p, &bad).map_err(|_| format!("настройки битые ({e}) и не откладываются"))?;
+            Ok((Settings::fresh(), Some(format!("Настройки не читались ({e}), отложены в {}. Начинаю с чистых.", bad.display()))))
+        }
+    }
 }
 
 /// Поменять одно поле в свежепрочитанных настройках: файл пишут и окно, и мост, — так никто не затрёт чужую правку.
+/// Файл не прочитался — правку не сохраняем: иначе пустые настройки легли бы поверх прокси.
 /// shortcut: две записи в одну миллисекунду могут разминуться; для правок руками и редкого закрепления IP хватает.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
-    let mut s = load();
-    f(&mut s);
-    if let Err(e) = save(&s) { crate::journal::add(crate::journal::Level::Bad, format!("Не сохранил настройки: {e}")); }
-    s
+    match read_noted(&path()) {
+        Ok(mut s) => {
+            f(&mut s);
+            if let Err(e) = save(&s) { crate::journal::add(crate::journal::Level::Bad, format!("Не сохранил настройки: {e}")); }
+            s
+        }
+        Err(e) => {
+            crate::journal::add(crate::journal::Level::Bad, format!("Настройки не прочитались ({e}), правка не сохранена"));
+            Settings::fresh()
+        }
+    }
 }
 
 pub fn save(s: &Settings) -> Result<(), String> {
@@ -144,6 +176,24 @@ pub fn clod_helper_proxies() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_settings_are_set_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rustych-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        assert_eq!(read(&p).unwrap().0.port, DEFAULT_PORT); // нет файла — свежие
+        std::fs::write(&p, r#"{"port": 2000, "proxies": ["dpapi:x"]}"#).unwrap();
+        assert_eq!(read(&p).unwrap().0.proxies.len(), 1);
+        std::fs::write(&p, "{ битый").unwrap();
+        let (s, note) = read(&p).unwrap();
+        assert!(s.port == DEFAULT_PORT && note.is_some());
+        assert!(!p.exists(), "битый файл должен уйти в сторону");
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).collect();
+        assert_eq!(kept.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn seal_roundtrip() {

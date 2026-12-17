@@ -46,10 +46,6 @@ export global App {
     in property <int> way;              // 0 direct, 1 around VPN, 2 through VPN
     in property <string> proxy-name;
     in property <bool> proxy-ok;
-    in property <bool> env-ok;
-    in property <bool> guard-ok;
-    in property <string> conns;
-    in property <string> traffic;
     // proxies
     in property <[ProxyRow]> proxies;
     in property <bool> checking;
@@ -63,6 +59,8 @@ export global App {
     in property <string> guard-state;
     in property <bool> guard-busy;
     in-out property <string> guard-msg;
+    in property <string> desktop-note;
+    in property <bool> desktop-foreign;
     in property <bool> env-on;
     in property <string> env-current;
     in-out property <int> mode;
@@ -350,12 +348,13 @@ component Overview inherits VerticalLayout {
             Rectangle { height: 1px; background: Theme.separator; }
             Step {
                 num: "3"; done: App.guard-on && !App.guard-stale;
-                title: "Защита в брандмауэре";
+                title: "Claude Desktop и защита";
                 sub: App.guard-msg != "" ? App.guard-msg
-                    : App.guard-stale ? "Claude Desktop обновился — обновите защиту"
-                    : App.guard-on ? "Мимо прокси к Anthropic не пройти ни одной программе"
-                    : "Не пускает к Anthropic мимо прокси. Нужно окно UAC";
-                sub-color: App.guard-msg != "" ? Theme.red : (App.guard-on && !App.guard-stale) ? Theme.secondary : Theme.orange;
+                    : App.desktop-foreign ? App.desktop-note
+                    : App.guard-stale ? "Обновился Claude Desktop или сменился порт — обновите"
+                    : App.guard-on ? "Desktop через мост, мимо прокси к Anthropic не пройти"
+                    : "Desktop пойдёт через мост, Anthropic мимо прокси закроется. Нужно окно UAC";
+                sub-color: App.guard-msg != "" ? Theme.red : (App.guard-on && !App.guard-stale && !App.desktop-foreign) ? Theme.secondary : Theme.orange;
                 VerticalLayout { alignment: center;
                     Button {
                         text: App.guard-busy ? "Жду UAC…" : App.guard-stale ? "Обновить" : App.guard-on ? "Подробнее" : "Включить";
@@ -463,8 +462,8 @@ component Protection inherits VerticalLayout {
     Section { title: "Защита"; note: "Чтобы Claude не мог выйти в сеть мимо прокси ни из Desktop, ни из терминала, ни из браузера."; }
     if App.guard-stale: InfoBar {
         level: "warning";
-        title: "Claude Desktop обновился";
-        detail: "Запрет UDP стоит на старый exe и сейчас не работает. Обновите защиту — нужно одно окно UAC.";
+        title: "Защиту нужно обновить";
+        detail: "Обновился Claude Desktop или сменился порт моста: правила смотрят не туда. Нужно одно окно UAC.";
         action: "Обновить";
         action-enabled: !App.guard-busy;
         acted => { App.guard(true); }
@@ -474,17 +473,19 @@ component Protection inherits VerticalLayout {
         g := VerticalLayout {
             Row {
                 glyph: "\u{E83D}";
-                title: "Брандмауэр: Anthropic только через прокси";
+                title: "Claude Desktop через мост, Anthropic только через прокси";
                 sub: App.guard-state;
                 sub-color: App.guard-on ? Theme.secondary : Theme.orange;
                 VerticalLayout { alignment: center;
                     Button { text: App.guard-busy ? "Жду UAC…" : App.guard-on ? "Снять" : "Включить"; primary: !App.guard-on; enabled: !App.guard-busy; clicked => { App.guard(!App.guard-on); } } }
             }
             if App.guard-msg != "": HorizontalLayout { padding-left: 62px; padding-bottom: 12px; Caption { text: App.guard-msg; color: Theme.red; } }
+            HorizontalLayout { padding-left: 62px; padding-right: 14px; padding-bottom: 12px;
+                Caption { text: App.desktop-note; color: App.desktop-foreign ? Theme.orange : Theme.secondary; } }
             Rectangle { height: 1px; background: Theme.separator; }
             HorizontalLayout {
                 padding: 14px; padding-left: 62px;
-                Caption { text: "Запрещает исходящие соединения в сети Anthropic (160.79.104.0/21, 2607:6bc0::/48) всем программам. Мост ходит к прокси, а не к Anthropic, поэтому работает. Claude Desktop дополнительно запрещён UDP, чтобы WebRTC не показал настоящий IP. Сайт claude.ai в браузере без прокси тоже не откроется."; }
+                Caption { text: "Одно окно UAC делает три вещи. Claude Desktop получает прокси через свою штатную политику в реестре (egressProxyUrl) и после перезапуска весь идёт через мост. Брандмауэр запрещает всем программам сети Anthropic (160.79.104.0/21, 2607:6bc0::/48) — мост ходит к прокси, а не к Anthropic, поэтому работает. Claude Desktop запрещён UDP, чтобы WebRTC не показал настоящий IP. Сайт claude.ai в браузере без прокси не откроется."; }
             }
         }
     }
@@ -643,7 +644,7 @@ component Settings inherits VerticalLayout {
             Row {
                 glyph: "\u{E968}";
                 title: "Порт моста";
-                sub: App.port-msg != "" ? App.port-msg : "Claude Code подключается к 127.0.0.1:" + App.port + ". После смены переменные HTTPS_PROXY обновятся сами.";
+                sub: App.port-msg != "" ? App.port-msg : "Claude Code — 127.0.0.1:" + App.port + ", Claude Desktop — следующий порт, :" + (App.port.to-float() + 1) + ". HTTPS_PROXY после смены обновится сам, защиту попросит обновить.";
                 sub-color: App.port-msg != "" ? Theme.red : Theme.secondary;
                 VerticalLayout { alignment: center; pf := Field { width: 90px; text: App.port; accepted(t) => { App.set-port(t); } } }
             }

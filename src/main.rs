@@ -30,7 +30,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--guard") {
         let on = args.get(1).map(String::as_str) == Some("on");
-        std::process::exit(guard::apply_elevated(on, args.get(2).map(String::as_str)));
+        std::process::exit(guard::apply_elevated(on, args.get(2).map(String::as_str), args.get(3).and_then(|p| p.parse().ok())));
     }
     match args.first().map(String::as_str) {
         Some("--bridge") => return bridge_main(),

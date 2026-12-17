@@ -568,26 +568,6 @@ pub fn env() -> Env {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(h) = &home {
-            let lib = h.join("Library");
-            let c = lib.join("Application Support").join("Claude");
-            if c.is_dir() && looks_like_user_data(&c) {
-                e.desktop_dirs.push(c);
-            }
-            const ID: &str = "com.anthropic.claudefordesktop";
-            e.desktop_extra.push((Group::Logs, lib.join("Logs").join("Claude")));
-            e.desktop_extra.push((Group::Cache, lib.join("Caches").join(ID)));
-            // Кэш обновлятора Squirrel (ShipIt).
-            e.desktop_extra.push((Group::Cache, lib.join("Caches").join(format!("{ID}.ShipIt"))));
-            e.desktop_extra.push((Group::Login, lib.join("HTTPStorages").join(ID)));
-            e.desktop_extra.push((Group::Login, lib.join("HTTPStorages").join(format!("{ID}.binarycookies"))));
-            e.desktop_extra.push((Group::Cache, lib.join("Saved Application State").join(format!("{ID}.savedState"))));
-            e.code_extra.push(lib.join("Caches").join("claude-cli-nodejs"));
-            e.keychain = true;
-        }
-    }
 
     // Claude Code: CLAUDE_CONFIG_DIR переносит и ~/.claude, и .claude.json.
     // Конфиг в домашней папке при этом тоже чистим: он остаётся от прежних запусков.
@@ -626,8 +606,6 @@ fn size_of(p: &Path) -> Option<(u64, u32)> {
     let mut stack = vec![p.to_path_buf()];
     // Жёсткие ссылки считаем один раз: cargo в target/ дублирует ими файлы,
     // и на Маке 19 ГБ рабочих папок показывались как 33 ГБ.
-    #[cfg(unix)]
-    let mut seen = std::collections::HashSet::new();
     while let Some(d) = stack.pop() {
         for entry in read_dir(&d) {
             // Метаданные из самого перечисления папки: без лишнего обращения
@@ -636,13 +614,6 @@ fn size_of(p: &Path) -> Option<(u64, u32)> {
             if m.is_dir() && !m.file_type().is_symlink() {
                 stack.push(entry.path());
             } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
-                        continue;
-                    }
-                }
                 bytes += m.len();
             }
         }
@@ -990,11 +961,6 @@ fn link_to_dir(meta: &std::fs::Metadata) -> bool {
         let a = meta.file_attributes();
         a & DIRECTORY != 0 && a & REPARSE_POINT != 0
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = meta;
-        false
-    }
 }
 
 /// Удалить с повторами: только что закрытая программа ещё держит файлы.
@@ -1112,20 +1078,6 @@ pub fn wipe_env(env: &Env, include_desktop: bool, include_code: bool, include_ch
     res
 }
 
-#[cfg(target_os = "macos")]
-fn keychain_delete(service: &str) {
-    // Записей может быть несколько - удаляем, пока находятся.
-    for _ in 0..5 {
-        let ok = std::process::Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", service])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            break;
-        }
-    }
-}
 #[cfg(not(target_os = "macos"))]
 fn keychain_delete(_service: &str) {}
 
@@ -1276,14 +1228,6 @@ fn credential_delete(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn tpm_delete(_name: &str) -> Result<(), String> {
-    Ok(())
-}
-#[cfg(not(target_os = "windows"))]
-fn credential_delete(_target: &str) -> Result<(), String> {
-    Ok(())
-}
 
 // ─── Процессы ───────────────────────────────────────────────────────
 
@@ -1380,62 +1324,9 @@ fn processes(env: &Env) -> Procs {
     out
 }
 
-/// macOS: чей это процесс.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, PartialEq, Eq)]
-enum MacProc {
-    Desktop,
-    Helper,
-    Cli,
-}
 
-#[cfg(any(target_os = "macos", test))]
-fn mac_proc(exe: &str, name: &str, code_dir: Option<&Path>, npm_cli: bool) -> Option<MacProc> {
-    if exe.contains("/Claude.app/Contents/") {
-        return Some(MacProc::Desktop);
-    }
-    if exe.contains("/Application Support/Claude/") {
-        return Some(MacProc::Helper);
-    }
-    // Claude Code вкладки Code и сервер удалённых сессий, которые запускает
-    // Desktop: ~/.claude/remote/ccd-cli/<версия>, ~/.claude/remote/srv/<хэш>/server.
-    // Имя процесса у них - версия или «server», а не «claude».
-    if code_dir.is_some_and(|d| Path::new(exe).starts_with(d.join("remote"))) {
-        return Some(MacProc::Helper);
-    }
-    // Отдельный Claude Code: Homebrew/npm (имя claude) или родной установщик
-    // (~/.local/share/claude/versions/<версия> - имя процесса тоже версия).
-    if name == "claude" || exe.contains("/.local/share/claude/versions/") || npm_cli {
-        return Some(MacProc::Cli);
-    }
-    None
-}
 
-#[cfg(target_os = "macos")]
-fn processes(env: &Env) -> Procs {
-    let sys = process_list();
-    let mine = mine(&sys);
-    let mut out = Procs::default();
-    for (pid, p) in sys.processes() {
-        if !mine(p) {
-            continue;
-        }
-        let exe = p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        let name = p.name().to_string_lossy();
-        match mac_proc(&exe, &name, env.code_dir.as_deref(), is_npm_cli(p)) {
-            Some(MacProc::Desktop) => out.desktop.push(pid.as_u32()),
-            Some(MacProc::Helper) => out.helpers.push(pid.as_u32()),
-            Some(MacProc::Cli) => out.cli.push(pid.as_u32()),
-            None => {}
-        }
-    }
-    out
-}
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn processes(_env: &Env) -> Procs {
-    Procs::default()
-}
 
 fn kill(pids: &[u32]) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -1465,24 +1356,6 @@ fn wait_until(secs: u64, left: impl Fn() -> bool) -> bool {
 fn ask_desktop_to_quit(pids: &[u32]) {
     let _ = crate::claude_app::end_session(pids);
 }
-/// macOS: SIGTERM главному процессу - Electron выходит штатно, как по ⌘Q,
-/// и сохраняет данные. AppleScript «quit» тут не годится: macOS спрашивает
-/// разрешение «Clod Helper хочет управлять Claude», и очистка ждала ответа.
-#[cfg(target_os = "macos")]
-fn ask_desktop_to_quit(pids: &[u32]) {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet));
-    for pid in pids {
-        if let Some(p) = sys.process(Pid::from_u32(*pid)) {
-            if p.exe().is_some_and(|e| e.ends_with("Contents/MacOS/Claude")) {
-                let _ = p.kill_with(Signal::Term);
-            }
-        }
-    }
-}
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn ask_desktop_to_quit(_pids: &[u32]) {}
 
 /// Закрыть всё, что пишет в данные Claude: Desktop (сначала вежливо -
 /// он сохраняет состояние и выходит; не вышел - завершаем), его Claude Code,
@@ -1931,25 +1804,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn mac_processes_are_classified() {
-        let code = Path::new("/Users/u/.claude");
-        let k = |exe: &str, name: &str| mac_proc(exe, name, Some(code), false);
-        assert_eq!(k("/Applications/Claude.app/Contents/MacOS/Claude", "Claude"), Some(MacProc::Desktop));
-        assert_eq!(
-            k("/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)", "Claude Helper (Renderer)"),
-            Some(MacProc::Desktop)
-        );
-        // Claude Code вкладки Code и сервер удалённых сессий - имена не «claude».
-        assert_eq!(k("/Users/u/.claude/remote/ccd-cli/2.1.325-1b2c3c6aecdd", "2.1.325-1b2c3c6aecdd"), Some(MacProc::Helper));
-        assert_eq!(k("/Users/u/.claude/remote/srv/8737/server", "server"), Some(MacProc::Helper));
-        assert_eq!(k("/Users/u/Library/Application Support/Claude/claude-code/2.1.0/claude", "claude"), Some(MacProc::Helper));
-        assert_eq!(k("/opt/homebrew/Caskroom/claude-code/2.1.0/claude", "claude"), Some(MacProc::Cli));
-        assert_eq!(k("/Users/u/.local/share/claude/versions/2.1.3", "2.1.3"), Some(MacProc::Cli));
-        assert_eq!(mac_proc("/opt/homebrew/bin/node", "node", Some(code), true), Some(MacProc::Cli));
-        // Свой мост и чужие программы не трогаем.
-        assert_eq!(k("/Users/u/Library/Application Support/ClaudeDesktopProxy/clod-bridge", "clod-bridge"), None);
-        assert_eq!(k("/Applications/Clod Helper.app/Contents/MacOS/clod-helper", "clod-helper"), None);
-        assert_eq!(k("/opt/homebrew/bin/node", "node"), None);
-    }
 }

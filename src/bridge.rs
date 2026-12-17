@@ -4,7 +4,6 @@
 use crate::config::Mode;
 use crate::core::{core, lock};
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -62,37 +61,47 @@ pub fn via_proxy(host: &str, mode: Mode) -> bool {
 
 static TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// (Пере)запустить мост на порту. Ошибка привязки видна в `Core::listen_error`.
+/// Слушать порт; прошлый (абортнутый) слушатель отпускает его не мгновенно — пробуем 2 с.
+async fn bind(port: u16) -> Result<TcpListener, String> {
+    let mut tries = 0;
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => return Ok(l),
+            Err(_) if tries < 10 => { tries += 1; tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
+            Err(e) => return Err(format!("Порт {port} занят или недоступен: {e}")),
+        }
+    }
+}
+
+async fn accept(l: TcpListener, desktop: bool) {
+    loop {
+        let Ok((s, _)) = l.accept().await else { continue };
+        tokio::spawn(handle(s, desktop));
+    }
+}
+
+/// (Пере)запустить мост: `port` — для Claude Code, `port + 1` — для Claude Desktop (всё через прокси).
+/// Ошибка привязки видна в `Core::listen_error`.
 pub fn restart(rt: &tokio::runtime::Handle, port: u16) {
     if let Some(t) = lock(&TASK).take() { t.abort(); }
+    let desktop = crate::guard::desktop_port(port);
     let h = rt.spawn(async move {
-        // абортнутый прошлый слушатель отпускает порт не мгновенно
-        let mut tries = 0;
-        let l = loop {
-            match TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(l) => break l,
-                Err(e) if tries < 10 => { tries += 1; let _ = e; tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
-                Err(e) => {
-                    let msg = format!("Порт {port} занят или недоступен: {e}");
-                    crate::journal::add(crate::journal::Level::Bad, msg.clone());
-                    *lock(&core().listen_error) = Some(msg);
-                    return;
-                }
+        let (code, desk) = (bind(port).await, bind(desktop).await);
+        let (code, desk) = match (code, desk) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                crate::journal::add(crate::journal::Level::Bad, e.clone());
+                *lock(&core().listen_error) = Some(e);
+                return;
             }
         };
         *lock(&core().listen_error) = None;
-        crate::journal::add(crate::journal::Level::Info, format!("Мост слушает 127.0.0.1:{port}"));
-        loop {
-            let Ok((s, _)) = l.accept().await else { continue };
-            tokio::spawn(handle(s));
-        }
+        crate::journal::add(crate::journal::Level::Info, format!("Мост слушает 127.0.0.1:{port} (Claude Code) и :{desktop} (Claude Desktop)"));
+        // abort этой задачи останавливает оба слушателя
+        tokio::join!(accept(code, false), accept(desk, true));
     });
     *lock(&TASK) = Some(h);
 }
-
-struct Active;
-impl Active { fn new() -> Self { core().active.fetch_add(1, Ordering::Relaxed); Active } }
-impl Drop for Active { fn drop(&mut self) { core().active.fetch_sub(1, Ordering::Relaxed); } }
 
 async fn read_head(s: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
@@ -122,23 +131,26 @@ pub fn split_authority(a: &str, default_port: u16) -> Option<(String, u16)> {
     }
 }
 
-/// Заголовки запроса без Proxy-*, со строкой запроса в обычном виде (`GET /path`).
+/// Заголовки запроса без Proxy-*, со строкой запроса в обычном виде (`GET /path`) и `Connection: close`:
+/// дальше мост только перекачивает байты, и следующий запрос клиента по этому же соединению
+/// (возможно, к другому сайту) ушёл бы первому сайту. Закрыв соединение, клиент откроет новое.
 fn origin_form(head: &[u8], path: &str, method: &str, version: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
     let mut out = format!("{method} {path} {version}\r\n");
     for line in text.split("\r\n").skip(1) {
         if line.is_empty() { continue; }
         let l = line.to_ascii_lowercase();
-        if l.starts_with("proxy-") { continue; }
+        if l.starts_with("proxy-") || l.starts_with("connection:") || l.starts_with("keep-alive:") { continue; }
         out += line;
         out += "\r\n";
     }
-    out += "\r\n";
+    out += "Connection: close\r\n\r\n";
     out.into_bytes()
 }
 
-async fn handle(mut client: TcpStream) {
-    let _a = Active::new();
+/// `desktop` — соединение Claude Desktop: весь его трафик — это сам Claude, поэтому всё через прокси
+/// (внутренние адреса — напрямую, как в режиме «всё через прокси»).
+async fn handle(mut client: TcpStream, desktop: bool) {
     let _ = client.set_nodelay(true);
     let Some((head, early)) = read_head(&mut client).await else { return };
     let first = String::from_utf8_lossy(&head[..head.iter().position(|&b| b == b'\r').unwrap_or(head.len())]).into_owned();
@@ -157,7 +169,7 @@ async fn handle(mut client: TcpStream) {
         return reply(&mut client, 400).await;
     };
     let c = core();
-    let mode = lock(&c.settings).mode;
+    let mode = if desktop { Mode::All } else { lock(&c.settings).mode };
     let mut proxied = via_proxy(&host, mode);
     // режим «всё через прокси»: имя, которое ведёт во внутреннюю сеть (corp.example.ru → 10.x), — напрямую
     if proxied && !is_anthropic(&host)
@@ -180,10 +192,7 @@ async fn handle(mut client: TcpStream) {
         if server.write_all(&req).await.is_err() { return; }
     }
     if !early.is_empty() && server.write_all(&early).await.is_err() { return; }
-    if let Ok((a, b)) = tokio::io::copy_bidirectional(&mut client, &mut server).await {
-        let counter = if proxied { &c.bytes_proxy } else { &c.bytes_direct };
-        counter.fetch_add(a + b, Ordering::Relaxed);
-    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
 }
 
 async fn reply(s: &mut TcpStream, code: u16) {
@@ -214,8 +223,8 @@ mod tests {
         assert_eq!(split_authority("api.anthropic.com:443", 1), Some(("api.anthropic.com".into(), 443)));
         assert_eq!(split_authority("[::1]:8080", 1), Some(("::1".into(), 8080)));
         assert_eq!(split_authority("example.com", 80), Some(("example.com".into(), 80)));
-        let h = b"GET http://a.com/x HTTP/1.1\r\nHost: a.com\r\nProxy-Connection: keep-alive\r\n\r\n";
+        let h = b"GET http://a.com/x HTTP/1.1\r\nHost: a.com\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n";
         let o = String::from_utf8(origin_form(h, "/x", "GET", "HTTP/1.1")).unwrap();
-        assert_eq!(o, "GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n");
+        assert_eq!(o, "GET /x HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n");
     }
 }

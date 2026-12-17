@@ -13,6 +13,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 slint::include_modules!();
@@ -25,10 +26,11 @@ const UPDATE_EVERY_S: u64 = 6 * 3600;
 /// Путь exe на момент запуска: после подмены файла `current_exe` может указать на `.old`.
 static EXE: OnceLock<PathBuf> = OnceLock::new();
 fn exe() -> PathBuf { EXE.get().cloned().unwrap_or_default() }
+static BRIDGE_UPDATING: AtomicBool = AtomicBool::new(false);
 
 /// Защита: читается netsh и PowerShell, поэтому обновляется в фоне, а не каждую секунду.
 #[derive(Clone, Default)]
-struct GuardInfo { known: bool, on: bool, udp: bool, verified: Option<bool>, stale: bool, busy: bool, msg: String }
+struct GuardInfo { known: bool, on: bool, udp: bool, verified: Option<bool>, stale: bool, busy: bool, msg: String, desktop: guard::Policy }
 
 #[derive(Clone, Default)]
 struct ToolsInfo { scanned: bool, desktop: u64, code: u64, chats: u64, running: bool, wipe_busy: bool, wipe_msg: String, archive_busy: bool, archive_msg: String }
@@ -46,6 +48,7 @@ thread_local! {
     static LAST_ICON: Cell<Option<State>> = const { Cell::new(None) };
     static LAST_LEVEL: Cell<i32> = const { Cell::new(-1) };
     static SECS: Cell<u64> = const { Cell::new(0) };
+    static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
@@ -106,6 +109,7 @@ fn on_cmd(cmd: TrayCmd) {
 
 fn open() {
     let Some(w) = win() else { return };
+    CAN_IMPORT.with(|c| *c.borrow_mut() = None);
     fill(&w);
     let _ = w.show();
     w.window().set_minimized(false);
@@ -181,7 +185,7 @@ fn tick() {
     let sn = link::status();
     SNAP.with(|s| *s.borrow_mut() = sn.clone());
     // мост упал или его закрыли снаружи — поднимаем, но не чаще раза в 10 с
-    if sn.is_none() && n % 10 == 0 && !link::running() { start_bridge(); }
+    if sn.is_none() && n % 10 == 0 && !BRIDGE_UPDATING.load(Ordering::SeqCst) && !link::running() { start_bridge(); }
     if n == UPDATE_FIRST_S || (n > UPDATE_FIRST_S && n % UPDATE_EVERY_S == UPDATE_FIRST_S) {
         if config::load().auto_update { check_update(); }
     }
@@ -200,12 +204,13 @@ fn tick() {
     // первые секунды мост только поднимается — не пугаем тостом
     if st.level == 2 && prev != 2 && prev != -1 && n > 5 { tray::toast(&st.headline, &st.detail); }
     if prev == 2 && st.level < 2 { tray::toast("Claude снова в сети", "Прокси с закреплённым IP отвечает"); }
-    if let Some(w) = win().filter(|w| w.window().is_visible()) { fill(&w); }
+    if let Some(w) = win().filter(|w| w.window().is_visible()) { fill_with(&w, &s); }
 }
 
-fn fill(w: &MainWindow) {
+fn fill(w: &MainWindow) { fill_with(w, &config::load()) }
+
+fn fill_with(w: &MainWindow, s: &config::Settings) {
     let a = w.global::<App>();
-    let s = config::load();
     let sn = snap();
     let urls: Vec<Upstream> = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect();
     // снимок моста относится к этим прокси, только если список совпал (после правки мост перечитает настройки)
@@ -230,11 +235,6 @@ fn fill(w: &MainWindow) {
     a.set_way(sn.as_ref().map_or(0, |x| x.way as i32));
     a.set_proxy_name(sn.as_ref().and_then(|x| x.current).map(title).unwrap_or_default().into());
     a.set_proxy_ok(st.level == 0 || (st.level == 1 && live.iter().flatten().any(|p| p.ok == Some(true))));
-    a.set_env_ok(env_on);
-    a.set_guard_ok(g.on && !g.stale);
-    let (active, bp, bd) = sn.as_ref().map_or((0, 0, 0), |x| (x.active, x.bytes_proxy, x.bytes_direct));
-    a.set_conns(format!("Сейчас {}", plural(active, "соединение", "соединения", "соединений")).into());
-    a.set_traffic(format!("через прокси {}, напрямую {}", bytes(bp), bytes(bd)).into());
 
     // прокси
     let rows: Vec<ProxyRow> = urls.iter().zip(&live).enumerate().map(|(i, (u, p))| {
@@ -258,7 +258,9 @@ fn fill(w: &MainWindow) {
     }).collect();
     a.set_proxies(model(rows));
     a.set_checking(sn.as_ref().is_some_and(|x| x.checking));
-    a.set_can_import(!config::clod_helper_proxies().is_empty());
+    // файл Clod Helper читаем не каждую секунду, а при открытии окна и смене страницы
+    let can_import = CAN_IMPORT.with(|c| *c.borrow_mut().get_or_insert_with(|| !config::clod_helper_proxies().is_empty()));
+    a.set_can_import(can_import);
     a.set_allow_other_ip(s.allow_other_ip);
     a.set_locked_ip(s.locked_ip.clone().unwrap_or_default().into());
 
@@ -274,6 +276,13 @@ fn fill(w: &MainWindow) {
         (_, true, Some(true)) => "Включено и проверено: прямое соединение с Anthropic не проходит.",
         (_, true, None) => "Включено.",
     }.into());
+    let dport = guard::desktop_port(s.port);
+    a.set_desktop_note(match (&g.desktop, g.on) {
+        (guard::Policy::Foreign(u), _) => format!("Claude Desktop настроен на другой прокси ({u}). RustyCH эту настройку не трогает."),
+        (_, true) if !g.stale => format!("Claude Desktop ходит через мост на 127.0.0.1:{dport}, весь его трафик — через прокси."),
+        _ => format!("Claude Desktop пойдёт через мост на 127.0.0.1:{dport}: политика Claude в реестре, как у Clod Helper."),
+    }.into());
+    a.set_desktop_foreign(matches!(g.desktop, guard::Policy::Foreign(_)));
     a.set_env_on(env_on);
     a.set_env_current(if env_on { String::new() } else { envvar::get("HTTPS_PROXY").unwrap_or_default() }.into());
     a.set_mode(if s.mode == config::Mode::All { 1 } else { 0 });
@@ -306,11 +315,14 @@ fn fill(w: &MainWindow) {
     a.set_archive_msg(t.archive_msg.into());
 
     // журнал: общий файл, туда пишут и окно, и мост
-    let ev: Vec<EventRow> = journal::list().into_iter().map(|e| EventRow {
-        time: e.time.into(), text: e.text.into(),
-        level: match e.level { Level::Info => 0, Level::Good => 1, Level::Warn => 2, Level::Bad => 3 },
-    }).collect();
-    a.set_events(model(ev));
+    // разбор журнала (до 96 КБ) — только когда он на экране
+    if a.get_page() == 4 {
+        let ev: Vec<EventRow> = journal::list().into_iter().map(|e| EventRow {
+            time: e.time.into(), text: e.text.into(),
+            level: match e.level { Level::Info => 0, Level::Good => 1, Level::Warn => 2, Level::Bad => 3 },
+        }).collect();
+        a.set_events(model(ev));
+    }
     let hs: Vec<HostRow> = sn.as_ref().map(|x| x.hosts.iter().map(|h| HostRow {
         host: h.host.clone().into(), via: h.via_proxy, count: h.count as i32, ago: ago(h.secs_ago).into(),
     }).collect()).unwrap_or_default();
@@ -370,7 +382,7 @@ fn check_update() {
                     journal::add(Level::Good, format!("Скачана версия {v}"));
                     upd(|u| { u.busy = false; u.ready = Some(v.clone()); u.text.clear(); });
                     let hidden = win().is_none_or(|w| !w.window().is_visible());
-                    if hidden { restart(true); }
+                    if hidden { restart_when_idle(); }
                 }
                 Ok(None) => upd(|u| { u.busy = false; u.text = format!("Версия {VERSION}, последняя. Проверено в {}", &when[..5.min(when.len())]); }),
                 Err(e) => {
@@ -380,6 +392,17 @@ fn check_update() {
             }
         });
     });
+}
+
+/// Скрытое окно после обновления: перезапуск, но не посреди архива, очистки или окна UAC —
+/// иначе ZIP оборвётся. Заняты — пробуем раз в минуту.
+fn restart_when_idle() {
+    let busy = TOOLS.with(|t| { let t = t.borrow(); t.archive_busy || t.wipe_busy }) || export::progress().active
+        || GUARD.with(|g| g.borrow().busy);
+    let shown = win().is_some_and(|w| w.window().is_visible());
+    if shown { return; } // открыли окно — дальше кнопкой «Перезапустить»
+    if !busy { return restart(true); }
+    slint::Timer::single_shot(Duration::from_secs(60), restart_when_idle);
 }
 
 /// Запустить новую версию и выйти. Мост не трогаем: он живёт своим процессом.
@@ -402,14 +425,18 @@ fn maybe_update_bridge() {
         return;
     }
     UPD.with(|u| u.borrow_mut().bridge_waits = Some(VERSION.into()));
+    // пока мост обновляется, tick его не поднимает: иначе два запуска разом пишут один exe
+    if BRIDGE_UPDATING.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
         let r = wipe::running();
-        if r.desktop_running || r.cli_running > 0 { return; }
-        link::stop();
-        match link::start() {
-            Ok(()) => journal::add(Level::Good, format!("Мост обновлён: {} → {VERSION}", sn.version)),
-            Err(e) => journal::add(Level::Bad, e),
+        if !r.desktop_running && r.cli_running == 0 {
+            link::stop();
+            match link::start() {
+                Ok(()) => journal::add(Level::Good, format!("Мост обновлён: {} → {VERSION}", sn.version)),
+                Err(e) => journal::add(Level::Bad, e),
+            }
         }
+        BRIDGE_UPDATING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -421,11 +448,14 @@ fn refresh_guard() {
         let udp = guard::exists(guard::RULE_UDP);
         let verified = guard::verified();
         let exe = claude_app::exe();
-        let saved = config::load().guard_exe;
+        let s = config::load();
+        let desktop = guard::policy();
+        // Desktop смотрит в наш мост (или в чужой прокси, который мы не трогаем); сменили порт — уже нет
+        let desktop_ok = guard::policy_ours(s.port) || matches!(desktop, guard::Policy::Foreign(_));
         // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
-        let stale = on && exe.is_some() && (exe != saved || !udp);
+        let stale = on && ((exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
         later(move || {
-            GUARD.with(|g| { let mut g = g.borrow_mut(); (g.known, g.on, g.udp, g.verified, g.stale) = (true, on, udp, verified, stale); });
+            GUARD.with(|g| { let mut g = g.borrow_mut(); (g.known, g.on, g.udp, g.verified, g.stale, g.desktop) = (true, on, udp, verified, stale, desktop); });
             if let Some(w) = win() { fill(&w); }
         });
     });
@@ -524,10 +554,12 @@ fn wire(w: &MainWindow) {
         std::thread::spawn(move || {
             claude_app::forget();
             let exe = claude_app::exe();
-            let r = guard::apply(on, exe.as_deref());
+            let r = guard::apply(on, exe.as_deref(), config::load().port);
             if r.is_ok() {
                 config::update(|s| s.guard_exe = if on { exe.clone() } else { None });
-                journal::add(if on { Level::Good } else { Level::Warn }, if on { "Защита в брандмауэре включена" } else { "Защита в брандмауэре снята" });
+                journal::add(if on { Level::Good } else { Level::Warn }, if on { "Защита включена: Claude Desktop через мост, Anthropic мимо прокси закрыт" } else { "Защита снята, Claude Desktop без прокси" });
+                // Desktop читает политику при запуске
+                if wipe::running().desktop_running { tray::toast("Перезапустите Claude Desktop", "Тогда он пойдёт через мост по новым настройкам"); }
             }
             later(move || {
                 GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = false; g.msg = r.err().unwrap_or_default(); });
@@ -583,18 +615,21 @@ fn wire(w: &MainWindow) {
     a.on_set_port(|text| {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {
-            Ok(p) if p >= 1024 => {
+            // следующий порт — Claude Desktop
+            Ok(p) if (1024..u16::MAX).contains(&p) => {
                 let old = config::load().port;
                 if p != old {
                     let env_was = envvar::ours(old);
                     config::update(|s| s.port = p);
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
-                    journal::add(Level::Info, format!("Мост переехал на порт {p}"));
+                    journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
+                    // политика Desktop смотрит на старый порт — защита покажет «обновить»
+                    refresh_guard();
                 }
                 String::new()
             }
-            _ => "Порт — число от 1024 до 65535".into(),
+            _ => "Порт — число от 1024 до 65534".into(),
         };
         w.global::<App>().set_port_msg(msg.into());
         fill(&w);
@@ -618,11 +653,15 @@ fn wire(w: &MainWindow) {
         if let Some(w) = win() { fill(&w); }
     });
     a.on_start_bridge(|| { start_bridge(); });
-    a.on_page_shown(|p| match p {
-        2 => refresh_guard(),
-        3 => scan_tools(),
-        5 => check_update(),
-        _ => {}
+    a.on_page_shown(|p| {
+        CAN_IMPORT.with(|c| *c.borrow_mut() = None);
+        if let Some(w) = win() { fill(&w); }
+        match p {
+            2 => refresh_guard(),
+            3 => scan_tools(),
+            5 => check_update(),
+            _ => {}
+        }
     });
 }
 

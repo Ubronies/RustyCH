@@ -160,21 +160,6 @@ pub(crate) fn utc_offset() -> i64 {
             // Округляем до 15 минут: между двумя вызовами могла смениться минута.
             ((secs(&l) - secs(&u)) as f64 / 900.0).round() as i64 * 900
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            // «+0300» от date(1).
-            std::process::Command::new("/bin/date")
-                .arg("+%z")
-                .output()
-                .ok()
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    let sign = if s.starts_with('-') { -1 } else { 1 };
-                    let n: i64 = s.trim_start_matches(['+', '-']).parse().ok()?;
-                    Some(sign * ((n / 100) * 3600 + (n % 100) * 60))
-                })
-                .unwrap_or(0)
-        }
     })();
     *cache = Some((std::time::Instant::now(), v));
     v

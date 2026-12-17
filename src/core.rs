@@ -8,7 +8,7 @@ use crate::config::{self, Settings};
 use crate::journal::{self, Level};
 use crate::path::{self, Way};
 use crate::upstream::{self, HsError, Upstream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,11 +44,6 @@ pub struct Core {
     /// Через какой прокси (номер) шло последнее соединение Claude.
     pub current: Mutex<Option<usize>>,
     pub way: Mutex<Option<Way>>,
-    pub active: AtomicUsize,
-    pub bytes_proxy: AtomicU64,
-    pub bytes_direct: AtomicU64,
-    /// Соединений Claude, которые не пустили, потому что подходящего прокси не было.
-    pub held: AtomicU64,
     pub listen_error: Mutex<Option<String>>,
     pub checking: std::sync::atomic::AtomicBool,
     last_vpn: Mutex<Option<String>>,
@@ -65,21 +60,23 @@ pub fn core() -> &'static Arc<Core> { CORE.get().expect("core::init не выз�
 
 pub fn init(s: Settings) -> &'static Arc<Core> {
     let proxies = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).map(Proxy::new).collect();
-    CORE.get_or_init(|| Arc::new(Core {
+    CORE.get_or_init(|| Arc::new(Core::new(s, proxies)))
+}
+
+impl Core {
+    fn new(s: Settings, proxies: Vec<Proxy>) -> Core {
+        Core {
         settings: Mutex::new(s),
         proxies: Mutex::new(proxies),
         current: Mutex::new(None),
         way: Mutex::new(None),
-        active: AtomicUsize::new(0),
-        bytes_proxy: AtomicU64::new(0),
-        bytes_direct: AtomicU64::new(0),
-        held: AtomicU64::new(0),
         listen_error: Mutex::new(None),
         checking: std::sync::atomic::AtomicBool::new(false),
         last_vpn: Mutex::new(None),
         last_held_note: Mutex::new(None),
         hosts: Mutex::new(Vec::new()),
-    }))
+        }
+    }
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -144,7 +141,6 @@ impl Core {
                 }
             }
         }
-        self.held.fetch_add(1, Ordering::Relaxed);
         let mut t = lock(&self.last_held_note);
         if t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             *t = Some(Instant::now());
@@ -267,6 +263,7 @@ async fn check_one(i: usize) {
         Err(_) => None,
     };
     let label = up.label();
+    let fit_before = c.fit(i);
     let mut lock_now = None;
     {
         let mut ps = lock(&c.proxies);
@@ -307,7 +304,8 @@ async fn check_one(i: usize) {
             journal::add(Level::Good, format!("Claude закреплён за IP {ip}"));
         }
     }
-    if c.fit(i) == Fit::OtherIp {
+    // только при переходе: проверка раз в минуту иначе засыпала бы журнал одной строкой
+    if c.fit(i) == Fit::OtherIp && fit_before != Fit::OtherIp {
         let (ip, locked) = (lock(&c.proxies)[i].exit_ip.clone().unwrap_or_default(), lock(&c.settings).locked_ip.clone().unwrap_or_default());
         journal::add(Level::Warn, format!("Прокси {label} выходит с {ip}, а закреплён {locked} — Claude через него не пускаю"));
     }
@@ -377,10 +375,6 @@ pub struct Snap {
     /// 0 — напрямую, 1 — мимо VPN, 2 — через VPN
     pub way: u8,
     pub vpn: String,
-    pub active: u64,
-    pub bytes_proxy: u64,
-    pub bytes_direct: u64,
-    pub held: u64,
     pub locked_ip: Option<String>,
     pub allow_other_ip: bool,
     pub proxies: Vec<ProxySnap>,
@@ -407,8 +401,6 @@ pub fn snapshot() -> Snap {
         version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id(), at: unix_now(), port: s.port,
         listen_error: lock(&c.listen_error).clone(), checking: c.checking.load(Ordering::Relaxed),
         current: *lock(&c.current), way, vpn,
-        active: c.active.load(Ordering::Relaxed) as u64, bytes_proxy: c.bytes_proxy.load(Ordering::Relaxed),
-        bytes_direct: c.bytes_direct.load(Ordering::Relaxed), held: c.held.load(Ordering::Relaxed),
         locked_ip: s.locked_ip, allow_other_ip: s.allow_other_ip, proxies,
         hosts: lock(&c.hosts).iter().map(|h| HostSnap { host: h.host.clone(), via_proxy: h.via_proxy, count: h.count, secs_ago: h.at.elapsed().as_secs() }).collect(),
     }
@@ -417,6 +409,32 @@ pub fn snapshot() -> Snap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Главное правило: Claude идёт только через прокси с закреплённым IP.
+    #[test]
+    fn only_locked_ip_is_usable() {
+        let px = |ip: Option<&str>| {
+            let mut p = Proxy::new(Upstream::parse("1.2.3.4:80").unwrap());
+            p.exit_ip = ip.map(String::from);
+            p
+        };
+        let mut s = Settings::fresh();
+        // до проверок: только основной, резерв — нет
+        let c = Core::new(s.clone(), vec![px(None), px(None)]);
+        assert!(c.usable(0) && !c.usable(1));
+        // закреплён IP основного: резерв с тем же IP — да, с другим — нет
+        s.locked_ip = Some("203.0.113.7".into());
+        let c = Core::new(s.clone(), vec![px(Some("203.0.113.7")), px(Some("203.0.113.7")), px(Some("198.51.100.1"))]);
+        assert_eq!((c.usable(0), c.usable(1), c.usable(2)), (true, true, false));
+        // у основного сменился IP — и он больше не годится
+        let c = Core::new(s.clone(), vec![px(Some("198.51.100.1"))]);
+        assert!(!c.usable(0));
+        assert_eq!(c.order(), Vec::<usize>::new());
+        // другой IP разрешили руками
+        s.allow_other_ip = true;
+        let c = Core::new(s, vec![px(Some("198.51.100.1"))]);
+        assert!(c.usable(0));
+    }
 
     #[test]
     fn url_roundtrip_and_ip_pick() {
