@@ -1,41 +1,51 @@
-//! Значок в трее: «точка закрепления» — кольцо с точкой в центре, цвет по состоянию.
-//! Голубой лёд — IP закреплён и прокси отвечает; янтарь — на резерве или через VPN; красный — Claude без сети.
+//! Значок в трее: логотип (ui/assets/tray.bin, делает make_icons.py) и точка состояния в углу.
+//! Без точки — IP закреплён и прокси отвечает; янтарь — на резерве или через VPN; красный — Claude без сети.
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State { Good, Warn, Bad }
 
-fn color(s: State) -> (u8, u8, u8) {
-    match s { State::Good => (0x4c, 0xb8, 0xe8), State::Warn => (0xf0, 0xa0, 0x3c), State::Bad => (0xe5, 0x48, 0x4d) }
+static TRAY: &[u8] = include_bytes!("../ui/assets/tray.bin");
+
+/// Логотип размера s (или ближайшего меньшего из tray.bin) — ARGB, альфа умножена.
+fn logo(s: i32) -> (Vec<u32>, i32) {
+    let (mut best, mut at, mut i) = (0, 0, 0);
+    while i + 4 <= TRAY.len() {
+        let n = u32::from_le_bytes(TRAY[i..i + 4].try_into().unwrap()) as i32;
+        if best == 0 || n <= s { (best, at) = (n, i + 4); }
+        i += 4 + (n * n * 4) as usize;
+    }
+    let px = TRAY[at..at + (best * best * 4) as usize].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    (px, best)
 }
 
-/// ARGB (premultiplied) пиксели s×s.
-pub fn pixels(state: State, s: i32) -> Vec<u32> {
-    let (r, g, b) = color(state);
+/// ARGB (premultiplied) пиксели и их размер.
+pub fn pixels(state: State, s: i32) -> (Vec<u32>, i32) {
+    let (mut px, s) = logo(s);
+    let (r, g, b) = match state { State::Good => return (px, s), State::Warn => (0xf0, 0xa0, 0x3c), State::Bad => (0xe5, 0x48, 0x4d) };
+    // точка в правом нижнем углу с тёмной обводкой, чтобы читалась на логотипе
     let n = s as f32;
-    let c = n / 2.0;
-    let outer = n / 2.0 - 0.5;
-    let ring_in = outer * 0.62;
-    let ring_out = outer * 0.80;
-    let dot = outer * 0.26;
-    // покрытие окружности радиуса rad (1 px сглаживания)
+    let (c, rad) = (n * 0.74, n * 0.24);
     let cov = |d: f32, rad: f32| (rad - d + 0.5).clamp(0.0, 1.0);
-    let mut px = Vec::with_capacity((s * s) as usize);
     for y in 0..s {
         for x in 0..s {
             let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
-            let disc = cov(d, outer);
-            // белое: кольцо и точка
-            let white = (cov(d, ring_out) - cov(d, ring_in)).max(0.0).max(cov(d, dot));
-            let a = disc;
-            let mix = |ch: u8| ((ch as f32 * (1.0 - white) + 255.0 * white) * a) as u32;
-            px.push(((a * 255.0) as u32) << 24 | mix(r) << 16 | mix(g) << 8 | mix(b));
+            let (ring, dot) = (cov(d, rad), cov(d, rad - (n / 16.0).max(1.0)));
+            if ring == 0.0 { continue; }
+            let p = &mut px[(y * s + x) as usize];
+            let ch = |sh: u32, col: f32| {
+                let under = (*p >> sh & 0xff) as f32;
+                let over = 14.0 * (ring - dot) + col * dot; // обводка — тёмно-синий фон логотипа
+                ((under * (1.0 - ring) + over) as u32).min(255) << sh
+            };
+            let a = (((*p >> 24) as f32) * (1.0 - ring) + 255.0 * ring) as u32;
+            *p = a << 24 | ch(16, r as f32) | ch(8, g as f32) | ch(0, b as f32);
         }
     }
-    px
+    (px, s)
 }
 
-pub fn render(state: State, s: i32) -> HICON { make_icon(&pixels(state, s), s) }
+pub fn render(state: State, s: i32) -> HICON { let (px, s) = pixels(state, s); make_icon(&px, s) }
 
 /// Значок из ARGB-пикселей (прозрачность — альфа-канал, маска пустая). Из RustyRAM.
 fn make_icon(px: &[u32], s: i32) -> HICON {
@@ -59,53 +69,21 @@ fn make_icon(px: &[u32], s: i32) -> HICON {
     }
 }
 
-/// Файл .ico из тех же пикселей (16…256 px, PNG не нужен: 32-bit BMP внутри ICO). Для значка exe.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn ico_bytes(state: State) -> Vec<u8> {
-    let sizes = [16, 24, 32, 48, 64, 256];
-    let images: Vec<Vec<u8>> = sizes.iter().map(|&s| {
-        let px = pixels(state, s);
-        let mut v = Vec::new();
-        // BITMAPINFOHEADER, высота удвоена (цвет + маска)
-        for x in [40u32, s as u32, (s * 2) as u32] { v.extend_from_slice(&x.to_le_bytes()); }
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&32u16.to_le_bytes());
-        v.extend_from_slice(&[0u8; 24]);
-        for y in (0..s).rev() { for x in 0..s { v.extend_from_slice(&px[(y * s + x) as usize].to_le_bytes()); } }
-        v.extend(std::iter::repeat_n(0u8, ((s + 31) / 32 * 4 * s) as usize));
-        v
-    }).collect();
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0, 0, 1, 0]);
-    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * sizes.len() as u32;
-    for (s, img) in sizes.iter().zip(&images) {
-        let b = if *s >= 256 { 0 } else { *s as u8 };
-        out.extend_from_slice(&[b, b, 0, 0, 1, 0, 32, 0]);
-        out.extend_from_slice(&(img.len() as u32).to_le_bytes());
-        out.extend_from_slice(&offset.to_le_bytes());
-        offset += img.len() as u32;
-    }
-    for img in images { out.extend(img); }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn icon_has_transparent_corners_and_opaque_centre() {
-        let p = pixels(State::Good, 32);
-        assert_eq!(p[0] >> 24, 0);
-        assert_eq!(p[16 * 32 + 16] >> 24, 255);
-        assert!(render(State::Bad, 16) != std::ptr::null_mut());
-    }
-
-    /// Пересоздать ui/assets/icon.ico: cargo test write_app_icon -- --ignored
-    #[test]
-    #[ignore = "пишет файл значка в проект"]
-    fn write_app_icon() {
-        std::fs::write("ui/assets/icon.ico", ico_bytes(State::Good)).unwrap();
+    fn tray_logo_and_status_dot() {
+        let (good, s) = pixels(State::Good, 32);
+        assert_eq!(s, 32);
+        assert_eq!(good[0] >> 24, 0, "угол прозрачный");
+        assert_eq!(good[16 * 32 + 16] >> 24, 255, "центр непрозрачный");
+        let (bad, _) = pixels(State::Bad, 32);
+        assert_eq!(bad[0], good[0]);
+        assert_ne!(bad[23 * 32 + 23], good[23 * 32 + 23], "точка состояния в углу");
+        assert_eq!(pixels(State::Good, 30).1, 24, "берём ближайший меньший размер");
+        assert_eq!(pixels(State::Good, 8).1, 16);
+        assert!(!render(State::Bad, 16).is_null());
     }
 }

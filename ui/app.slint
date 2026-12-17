@@ -149,12 +149,13 @@ component NavItem inherits Rectangle {
     area := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
-// The brand mark: a ring with a pinned centre — the same shape as the tray icon.
+// The brand mark: the logo, with the status dot like the tray icon.
 component Mark inherits Rectangle {
-    in property <color> tint: Theme.accent;
-    width: 28px; height: 28px; border-radius: 14px; background: tint;
-    Rectangle { width: 18px; height: 18px; border-radius: 9px; border-width: 2px; border-color: white; background: transparent; }
-    Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: white; }
+    in property <color> tint;
+    in property <bool> dot;
+    width: 32px; height: 32px;
+    Image { source: @image-url("assets/logo.png"); width: 100%; height: 100%; }
+    if root.dot: Rectangle { x: 21px; y: 21px; width: 12px; height: 12px; border-radius: 6px; background: root.tint; border-width: 2px; border-color: Theme.backdrop; }
 }
 
 component Section inherits VerticalLayout {
@@ -732,6 +733,7 @@ component Settings inherits VerticalLayout {
 
 export component MainWindow inherits Window {
     title: "RustyCH";
+    icon: @image-url("assets/logo.png");
     // one fixed size: every page is laid out for it
     width: 800px;
     height: 580px;
@@ -747,7 +749,7 @@ export component MainWindow inherits Window {
             padding: 12px; padding-top: 16px; spacing: 2px;
             HorizontalLayout {
                 padding-left: 6px; padding-bottom: 14px; spacing: 10px;
-                Mark { tint: App.level == 3 ? Theme.accent : status; }
+                Mark { tint: status; dot: App.level == 1 || App.level == 2; }
                 VerticalLayout { alignment: center; spacing: 0px;
                     Heading { text: "RustyCH"; font-size: Theme.display; }
                     Caption { text: "Claude на одном IP"; } }
