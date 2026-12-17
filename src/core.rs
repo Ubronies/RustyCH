@@ -170,21 +170,16 @@ impl Core {
         }
     }
 
-    pub fn save(&self) {
-        let mut s = lock(&self.settings).clone();
-        let urls: Vec<String> = lock(&self.proxies).iter().map(|p| url_of(&p.up)).collect();
-        s.set_proxy_urls(&urls);
-        *lock(&self.settings) = s.clone();
-        if let Err(e) = config::save(&s) { journal::add(Level::Bad, format!("Не сохранил настройки: {e}")); }
-    }
-
-    pub fn set_proxies(&self, ups: Vec<Upstream>) {
+    /// Перечитать настройки (их поменяло окно): прокси, режим, порт. Проверки знакомых прокси не теряем.
+    pub fn reload(&self) {
+        let s = config::load();
+        let ups: Vec<Upstream> = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect();
         let old = lock(&self.proxies).clone();
-        // проверки уже знакомых прокси не теряем
+        let changed = old.iter().map(|p| &p.up).ne(ups.iter());
         let new = ups.into_iter().map(|u| old.iter().find(|p| p.up == u).cloned().unwrap_or_else(|| Proxy::new(u))).collect();
         *lock(&self.proxies) = new;
-        *lock(&self.current) = None;
-        self.save();
+        if changed { *lock(&self.current) = None; }
+        *lock(&self.settings) = s;
     }
 
     /// Закрепить IP, с которым сейчас выходит основной прокси.
@@ -192,7 +187,8 @@ impl Core {
         let ip = lock(&self.proxies).first().and_then(|p| p.exit_ip.clone());
         if let Some(ip) = ip {
             lock(&self.settings).locked_ip = Some(ip.clone());
-            self.save();
+            let keep = ip.clone();
+            config::update(|s| s.locked_ip = Some(keep));
             journal::add(Level::Info, format!("Закреплён IP {ip}"));
         }
     }
@@ -306,7 +302,8 @@ async fn check_one(i: usize) {
         let first = lock(&c.settings).locked_ip.is_none();
         if first {
             lock(&c.settings).locked_ip = Some(ip.clone());
-            c.save();
+            let keep = ip.clone();
+            config::update(|s| s.locked_ip = Some(keep));
             journal::add(Level::Good, format!("Claude закреплён за IP {ip}"));
         }
     }
@@ -344,6 +341,76 @@ pub async fn watch() {
         }
         tick += 1;
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+// ─── Снимок для окна ─────────────────────────────────────────────
+// Мост — отдельный процесс; окно раз в секунду читает этот снимок из status.json (см. link.rs).
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProxySnap {
+    /// «HTTP · host:port» — без логина и пароля
+    pub label: String,
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub latency_ms: Option<u32>,
+    pub ok: Option<bool>,
+    pub error: Option<String>,
+    pub way: Option<String>,
+    /// 0 — IP совпадает с закреплённым, 1 — неизвестно, 2 — другой IP
+    pub fit: u8,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HostSnap { pub host: String, pub via_proxy: bool, pub count: u32, pub secs_ago: u64 }
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Snap {
+    pub version: String,
+    pub pid: u32,
+    /// когда записан (секунды Unix): старый снимок — мост завис или умер
+    pub at: u64,
+    pub port: u16,
+    pub listen_error: Option<String>,
+    pub checking: bool,
+    pub current: Option<usize>,
+    /// 0 — напрямую, 1 — мимо VPN, 2 — через VPN
+    pub way: u8,
+    pub vpn: String,
+    pub active: u64,
+    pub bytes_proxy: u64,
+    pub bytes_direct: u64,
+    pub held: u64,
+    pub locked_ip: Option<String>,
+    pub allow_other_ip: bool,
+    pub proxies: Vec<ProxySnap>,
+    pub hosts: Vec<HostSnap>,
+}
+
+pub fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+pub fn snapshot() -> Snap {
+    let c = core();
+    let s = lock(&c.settings).clone();
+    let n = lock(&c.proxies).len();
+    let fits: Vec<u8> = (0..n).map(|i| match c.fit(i) { Fit::Yes => 0, Fit::Unknown => 1, Fit::OtherIp => 2 }).collect();
+    let proxies = lock(&c.proxies).iter().zip(fits).map(|(p, fit)| ProxySnap {
+        label: p.up.label(), exit_ip: p.exit_ip.clone(), country: p.country.clone(), latency_ms: p.latency_ms,
+        ok: p.ok, error: p.error.clone(), way: p.way.as_ref().map(Way::text), fit,
+    }).collect();
+    let (way, vpn) = match lock(&c.way).clone() {
+        Some(Way::Around { vpn, .. }) => (1, vpn),
+        Some(Way::Through { vpn }) => (2, vpn),
+        _ => (0, String::new()),
+    };
+    Snap {
+        version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id(), at: unix_now(), port: s.port,
+        listen_error: lock(&c.listen_error).clone(), checking: c.checking.load(Ordering::Relaxed),
+        current: *lock(&c.current), way, vpn,
+        active: c.active.load(Ordering::Relaxed) as u64, bytes_proxy: c.bytes_proxy.load(Ordering::Relaxed),
+        bytes_direct: c.bytes_direct.load(Ordering::Relaxed), held: c.held.load(Ordering::Relaxed),
+        locked_ip: s.locked_ip, allow_other_ip: s.allow_other_ip, proxies,
+        hosts: lock(&c.hosts).iter().map(|h| HostSnap { host: h.host.clone(), via_proxy: h.via_proxy, count: h.count, secs_ago: h.at.elapsed().as_secs() }).collect(),
     }
 }
 

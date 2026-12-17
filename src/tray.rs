@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TrayCmd { Open, Check, Quit }
+pub enum TrayCmd { Open, Check, Quit, QuitAll }
 
 const CLASS: &str = "RustyCH.tray";
 const WM_TRAY: u32 = WM_APP + 1;
@@ -57,6 +57,18 @@ pub fn single() -> bool {
             PostMessageW(h, WM_SHOW, 0, 0);
         }
         false
+    }
+}
+
+/// Подождать (до 10 с), пока прошлая копия выйдет и отпустит значок (перезапуск после обновления).
+pub fn wait_previous() {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    for _ in 0..100 {
+        // SAFETY: имя с NUL; хэндл закрываем сразу
+        let m = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(r"Local\RustyCH.single").as_ptr()) };
+        if m.is_null() { return; }
+        unsafe { CloseHandle(m) };
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -170,7 +182,8 @@ const MENU: &[(usize, &str, Option<TrayCmd>)] = &[
     (1, "Открыть RustyCH", Some(TrayCmd::Open)),
     (2, "Проверить прокси", Some(TrayCmd::Check)),
     (0, "", None),
-    (3, "Выход", Some(TrayCmd::Quit)),
+    (3, "Закрыть окно (мост работает)", Some(TrayCmd::Quit)),
+    (4, "Остановить мост и выйти", Some(TrayCmd::QuitAll)),
 ];
 
 /// Меню в цвет панели задач, как у значков Windows. Документированного способа нет: uxtheme.dll

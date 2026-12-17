@@ -37,12 +37,16 @@ pub struct Settings {
     /// Путь Claude.exe, на который в последний раз ставили запрет UDP (чтобы заметить обновление Claude).
     #[serde(default)]
     pub guard_exe: Option<String>,
+    /// Ставить новые версии с GitHub самой (окно — сразу, мост — когда Claude закрыт).
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 fn default_port() -> u16 { DEFAULT_PORT }
+fn yes() -> bool { true }
 
 impl Settings {
-    pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, ..Default::default() } }
+    pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, auto_update: true, ..Default::default() } }
 
     /// Строки прокси в открытом виде; битые (чужой ПК, другой пользователь) пропускаются.
     pub fn proxy_urls(&self) -> Vec<String> { self.proxies.iter().filter_map(|s| unseal(s)).collect() }
@@ -58,6 +62,15 @@ fn path() -> PathBuf { dir().join("settings.json") }
 
 pub fn load() -> Settings {
     std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(Settings::fresh)
+}
+
+/// Поменять одно поле в свежепрочитанных настройках: файл пишут и окно, и мост, — так никто не затрёт чужую правку.
+/// shortcut: две записи в одну миллисекунду могут разминуться; для правок руками и редкого закрепления IP хватает.
+pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
+    let mut s = load();
+    f(&mut s);
+    if let Err(e) = save(&s) { crate::journal::add(crate::journal::Level::Bad, format!("Не сохранил настройки: {e}")); }
+    s
 }
 
 pub fn save(s: &Settings) -> Result<(), String> {

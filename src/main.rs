@@ -1,6 +1,7 @@
 //! RustyCH (Rusty Clod Helper): мост-прокси, чтобы Claude всегда выходил в сеть с одного IP —
-//! и с VPN, и без. Одна программа в двух ролях: значок в трее с окном и `--guard on|off <Claude.exe>`
-//! (копия с правами администратора ставит правила брандмауэра и выходит).
+//! и с VPN, и без. Одна программа в трёх ролях: окно с трэем; `--bridge` — сам мост, отдельный процесс
+//! без окна (живёт, пока окно закрывают и обновляют); `--guard on|off <Claude.exe>` — копия с правами
+//! администратора ставит правила брандмауэра и выходит.
 #![windows_subsystem = "windows"]
 
 mod bridge;
@@ -11,11 +12,13 @@ mod envvar;
 mod guard;
 mod install;
 mod journal;
+mod link;
 mod path;
 mod route_table;
 mod tray;
 mod trayicon;
 mod ui;
+mod update;
 mod upstream;
 mod winsys;
 mod tools {
@@ -29,9 +32,44 @@ fn main() {
         let on = args.get(1).map(String::as_str) == Some("on");
         std::process::exit(guard::apply_elevated(on, args.get(2).map(String::as_str)));
     }
-    if args.first().map(String::as_str) == Some(install::UNINSTALL_ARG) { return install::uninstall(); }
+    match args.first().map(String::as_str) {
+        Some("--bridge") => return bridge_main(),
+        Some(install::UNINSTALL_ARG) => return install::uninstall(),
+        _ => {}
+    }
+    let after = args.iter().any(|a| a == "--after");
     // скачанная копия ставит себя в «Пуск → Rusty Inc» и запускается уже оттуда
-    if install::take_over() { return; }
-    let hidden = args.iter().any(|a| a == "--tray");
-    ui::run(hidden);
+    if !after && install::take_over() { return; }
+    ui::run(args.iter().any(|a| a == "--tray"), after);
+}
+
+/// Мост: без окна, пока его не попросят выйти. Один на сессию.
+fn bridge_main() {
+    if !link::claim() { return; }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
+    let s = config::load();
+    let port = s.port;
+    core::init(s);
+    journal::add(journal::Level::Info, format!("Мост {} запущен", env!("CARGO_PKG_VERSION")));
+    bridge::restart(rt.handle(), port);
+    let h = rt.handle().clone();
+    link::serve(move |cmd| match cmd {
+        link::Cmd::Reload => {
+            let c = core::core();
+            let old = core::lock(&c.settings).port;
+            c.reload();
+            let new = core::lock(&c.settings).port;
+            if new != old { bridge::restart(&h, new); }
+            h.spawn(core::check_all());
+        }
+        link::Cmd::Check => { h.spawn(core::check_all()); }
+        link::Cmd::Relock => core::core().relock(),
+        link::Cmd::Quit => {
+            journal::add(journal::Level::Info, "Мост остановлен");
+            let _ = std::fs::remove_file(link::status_path());
+            std::process::exit(0);
+        }
+    });
+    rt.spawn(link::publish());
+    rt.block_on(core::watch());
 }

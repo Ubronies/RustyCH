@@ -32,7 +32,7 @@ fn same(a: &Path, b: &Path) -> bool { a.to_string_lossy().eq_ignore_ascii_case(&
 pub fn is_installed() -> bool { std::env::current_exe().is_ok_and(|e| same(&e, &installed_exe())) }
 
 /// Сборка разработчика (target\debug|release) — её не ставим.
-fn is_dev_build() -> bool { std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase().contains(r"\target\")) }
+pub fn is_dev_build() -> bool { std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase().contains(r"\target\")) }
 
 /// «0.2.0» новее «0.1.9». Нечисловое — не новее.
 fn is_newer(a: &str, b: &str) -> bool {
@@ -165,6 +165,8 @@ pub fn uninstall() {
     let note = if guard_on { "\n\nПравила брандмауэра RustyCH тоже будут сняты — Windows попросит права администратора." } else { "" };
     if message(&format!("Удалить RustyCH?{note}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     crate::tray::ask_running_to_quit();
+    // мост — отдельный процесс из папки установки: без остановки его файл не удалить
+    crate::link::stop();
     let port = crate::config::load().port;
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
     let guard_err = if guard_on { crate::guard::apply(false, None).err() } else { None };

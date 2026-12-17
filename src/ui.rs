@@ -1,23 +1,30 @@
-//! Окно и трей: раз в секунду снимок состояния ядра уходит в свойства Slint и в значок.
-//! Всё медленное (netsh, PowerShell, сканирование папок Claude) — в отдельных потоках,
-//! результат возвращается в поток UI через `invoke_from_event_loop`.
-use crate::core::{self, Fit, core, lock};
+//! Окно и трей. Мост — отдельный процесс (`--bridge`): окно читает его снимок `status.json` раз в секунду
+//! и шлёт команды событиями (см. `link`). Окно можно закрыть и обновить, мост при этом работает.
+//! Всё медленное (netsh, PowerShell, сканирование папок, сеть) — в потоках, результат в UI через `invoke_from_event_loop`.
+use crate::core::Snap;
 use crate::journal::{self, Level};
+use crate::link::{self, Cmd};
 use crate::tools::{export, wipe};
 use crate::tray::{self, TrayCmd};
 use crate::trayicon::{self, State};
 use crate::upstream::Upstream;
-use crate::{bridge, claude_app, config, envvar, guard, winsys};
+use crate::{claude_app, config, envvar, guard, install, update, winsys};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 slint::include_modules!();
 
-static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-fn rt() -> &'static tokio::runtime::Handle { RT.get().expect("runtime").handle() }
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Первая проверка обновлений через 20 с после запуска, дальше раз в 6 часов.
+const UPDATE_FIRST_S: u64 = 20;
+const UPDATE_EVERY_S: u64 = 6 * 3600;
+
+/// Путь exe на момент запуска: после подмены файла `current_exe` может указать на `.old`.
+static EXE: OnceLock<PathBuf> = OnceLock::new();
+fn exe() -> PathBuf { EXE.get().cloned().unwrap_or_default() }
 
 /// Защита: читается netsh и PowerShell, поэтому обновляется в фоне, а не каждую секунду.
 #[derive(Clone, Default)]
@@ -26,31 +33,42 @@ struct GuardInfo { known: bool, on: bool, udp: bool, verified: Option<bool>, sta
 #[derive(Clone, Default)]
 struct ToolsInfo { scanned: bool, desktop: u64, code: u64, chats: u64, running: bool, wipe_busy: bool, wipe_msg: String, archive_busy: bool, archive_msg: String }
 
+/// Обновление: `ready` — версия уже лежит на месте exe и ждёт перезапуска.
+#[derive(Clone, Default)]
+struct UpdateInfo { busy: bool, ready: Option<String>, text: String, bridge_waits: Option<String> }
+
 thread_local! {
     static WIN: RefCell<Option<MainWindow>> = const { RefCell::new(None) };
     static GUARD: RefCell<GuardInfo> = RefCell::new(GuardInfo::default());
     static TOOLS: RefCell<ToolsInfo> = RefCell::new(ToolsInfo::default());
+    static UPD: RefCell<UpdateInfo> = RefCell::new(UpdateInfo::default());
+    static SNAP: RefCell<Option<Snap>> = const { RefCell::new(None) };
     static LAST_ICON: Cell<Option<State>> = const { Cell::new(None) };
     static LAST_LEVEL: Cell<i32> = const { Cell::new(-1) };
+    static SECS: Cell<u64> = const { Cell::new(0) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
+fn snap() -> Option<Snap> { SNAP.with(|s| s.borrow().clone()) }
 
 /// Выполнить в потоке UI (из любого потока).
 fn later(f: impl FnOnce() + Send + 'static) { let _ = slint::invoke_from_event_loop(f); }
 
-pub fn run(hidden: bool) {
+/// Обновлять умеет только установленная копия: dev-сборку из target\ подменять нельзя.
+fn can_update() -> bool { install::is_installed() && !install::is_dev_build() }
+
+pub fn run(hidden: bool, after: bool) {
+    // после обновления старая копия ещё закрывается — ждём её, иначе single() откажет
+    if after { tray::wait_previous(); }
     if !tray::single() { return; }
-    let _ = RT.set(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"));
+    let _ = EXE.set(std::env::current_exe().unwrap_or_default());
+    update::cleanup(&exe());
     let settings = config::load();
-    let port = settings.port;
-    if crate::install::is_installed() { crate::install::refresh_icons_if_updated(); }
+    if install::is_installed() { install::refresh_icons_if_updated(); }
     // автозапуск указывает на текущий exe: после установки или переноса путь обновится сам
     if settings.autostart { let _ = winsys::set_autostart(true); }
-    core::init(settings);
-    journal::add(Level::Info, format!("RustyCH {} запущен, мост на 127.0.0.1:{port}", env!("CARGO_PKG_VERSION")));
-    bridge::restart(rt(), port);
-    rt().spawn(core::watch());
+    if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
+    start_bridge();
 
     if slint::BackendSelector::new().renderer_name("femtovg".into()).select().is_err() {
         let _ = slint::BackendSelector::new().renderer_name("software".into()).select();
@@ -61,6 +79,7 @@ pub fn run(hidden: bool) {
     WIN.with(|c| *c.borrow_mut() = Some(w.clone_strong()));
     apply_theme(&w);
     tray::install(on_cmd);
+    if after { tray::toast(&format!("RustyCH обновлён до {VERSION}"), "Мост обновится, когда Claude будет закрыт"); }
     refresh_guard();
     tick();
     if !hidden { open(); }
@@ -75,8 +94,13 @@ pub fn run(hidden: bool) {
 fn on_cmd(cmd: TrayCmd) {
     match cmd {
         TrayCmd::Open => open(),
-        TrayCmd::Check => { rt().spawn(core::check_all()); }
+        TrayCmd::Check => { link::send(Cmd::Check); }
         TrayCmd::Quit => tray::exit_now(),
+        TrayCmd::QuitAll => {
+            link::stop();
+            journal::add(Level::Info, "Мост остановлен из трея");
+            tray::exit_now()
+        }
     }
 }
 
@@ -90,9 +114,13 @@ fn open() {
 fn apply_theme(w: &MainWindow) {
     let t = w.global::<Theme>();
     t.set_win10(winsys::is_win10());
-    let dark = lock(&core().settings).dark;
+    let dark = config::load().dark;
     t.set_dark(dark.unwrap_or_else(winsys::system_dark));
     w.global::<App>().set_theme(match dark { None => 0, Some(false) => 1, Some(true) => 2 });
+}
+
+fn start_bridge() {
+    if let Err(e) = link::start() { journal::add(Level::Bad, e); }
 }
 
 // ─── состояние ───────────────────────────────────────────────────
@@ -101,28 +129,25 @@ struct Status { level: i32, headline: String, detail: String }
 
 fn title(i: usize) -> String { if i == 0 { "Основной".into() } else { format!("Резерв {i}") } }
 
-fn status(guard_ok: bool, env_ok: bool) -> Status {
-    let c = core();
-    let px = lock(&c.proxies).clone();
-    let allow = lock(&c.settings).allow_other_ip;
-    let cur = *lock(&c.current);
-    let listen = lock(&c.listen_error).clone();
-    let fits: Vec<Fit> = (0..px.len()).map(|i| c.fit(i)).collect();
-    let usable = |i: usize| match fits[i] { Fit::Yes => true, Fit::Unknown => i == 0, Fit::OtherIp => allow };
-    let up = (0..px.len()).any(|i| px[i].ok == Some(true) && usable(i));
+fn status(snap: Option<&Snap>, proxies: usize, guard_ok: bool, env_ok: bool) -> Status {
     let s = |level, h: &str, d: String| Status { level, headline: h.into(), detail: d };
-    if px.is_empty() {
-        return s(3, "Прокси не задан", "Добавьте прокси на странице «Прокси». До этого мост не выпускает Claude в сеть.".into());
+    if proxies == 0 {
+        return s(3, "Прокси не задан", "Начните с шага 1 ниже. До этого мост не выпускает Claude в сеть.".into());
     }
-    if let Some(e) = listen { return s(2, "Мост не запустился", e); }
-    if px.iter().all(|p| p.ok.is_none()) { return s(1, "Проверяю прокси…", String::new()); }
-    if !up {
+    let Some(snap) = snap else {
+        return s(2, "Мост не запущен", "Claude не выходит в сеть. Перезапускаю мост…".into());
+    };
+    if let Some(e) = &snap.listen_error { return s(2, "Мост не запустился", e.clone()); }
+    let px = &snap.proxies;
+    if px.is_empty() || px.iter().all(|p| p.ok.is_none()) { return s(1, "Проверяю прокси…", String::new()); }
+    let usable = |i: usize| match px[i].fit { 0 => true, 1 => i == 0, _ => snap.allow_other_ip };
+    if !(0..px.len()).any(|i| px[i].ok == Some(true) && usable(i)) {
         return s(2, "Claude без сети", "Ни один прокси с закреплённым IP не отвечает. Claude ждёт, а не уходит с другого адреса.".into());
     }
-    if let Some(i) = cur.filter(|&i| i > 0) {
+    if let Some(i) = snap.current.filter(|&i| i > 0) {
         return s(1, "Работаю через резерв", format!("Основной прокси не отвечает, {} выходит с того же IP.", title(i).to_lowercase()));
     }
-    if !guard_ok || !env_ok { return s(1, "Claude на одном IP, но защита не полная", String::new()); }
+    if !guard_ok || !env_ok { return s(1, "Claude на одном IP", "Осталось пройти шаги ниже.".into()); }
     s(0, "Claude выходит с одного IP", String::new())
 }
 
@@ -141,87 +166,98 @@ fn plural(n: u64, one: &str, few: &str, many: &str) -> String {
     format!("{n} {w}")
 }
 
-fn ago(d: Duration) -> String {
-    match d.as_secs() { s if s < 60 => format!("{s} с назад"), s if s < 3600 => format!("{} мин назад", s / 60), s => format!("{} ч назад", s / 3600) }
+fn ago(s: u64) -> String {
+    match s { s if s < 60 => format!("{s} с назад"), s if s < 3600 => format!("{} мин назад", s / 60), s => format!("{} ч назад", s / 3600) }
 }
 
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 fn strings(v: &[&str]) -> ModelRc<SharedString> { model(v.iter().map(|s| SharedString::from(*s)).collect()) }
 
-/// Раз в секунду: значок трея всегда, окно — только когда видно.
+fn proxies_now() -> Vec<Upstream> { config::load().proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect() }
+
+/// Раз в секунду: снимок моста, значок трея, окно (если видно), мост и обновления по расписанию.
 fn tick() {
+    let n = SECS.with(|c| { c.set(c.get() + 1); c.get() });
+    let sn = link::status();
+    SNAP.with(|s| *s.borrow_mut() = sn.clone());
+    // мост упал или его закрыли снаружи — поднимаем, но не чаще раза в 10 с
+    if sn.is_none() && n % 10 == 0 && !link::running() { start_bridge(); }
+    if n == UPDATE_FIRST_S || (n > UPDATE_FIRST_S && n % UPDATE_EVERY_S == UPDATE_FIRST_S) {
+        if config::load().auto_update { check_update(); }
+    }
+    if n % 30 == 0 { maybe_update_bridge(); }
+
+    let s = config::load();
     let g = GUARD.with(|g| g.borrow().clone());
-    let port = lock(&core().settings).port;
-    let env_ok = envvar::ours(port);
+    let env_ok = envvar::ours(s.port);
     let guard_ok = !g.known || (g.on && g.verified != Some(false) && !g.stale);
-    let st = status(guard_ok, env_ok);
+    let st = status(sn.as_ref(), s.proxies.len(), guard_ok, env_ok);
     let icon = match st.level { 0 => State::Good, 2 => State::Bad, _ => State::Warn };
     if LAST_ICON.with(|l| l.replace(Some(icon))) != Some(icon) {
         tray::set_status(trayicon::render(icon, tray::icon_size()), &format!("RustyCH: {}", st.headline));
     }
     let prev = LAST_LEVEL.with(|l| l.replace(st.level));
-    if st.level == 2 && prev != 2 && prev != -1 { tray::toast(&st.headline, &st.detail); }
+    // первые секунды мост только поднимается — не пугаем тостом
+    if st.level == 2 && prev != 2 && prev != -1 && n > 5 { tray::toast(&st.headline, &st.detail); }
     if prev == 2 && st.level < 2 { tray::toast("Claude снова в сети", "Прокси с закреплённым IP отвечает"); }
     if let Some(w) = win().filter(|w| w.window().is_visible()) { fill(&w); }
 }
 
 fn fill(w: &MainWindow) {
     let a = w.global::<App>();
-    let c = core();
-    let s = lock(&c.settings).clone();
-    let px = lock(&c.proxies).clone();
-    let cur = *lock(&c.current);
-    let way = lock(&c.way).clone();
-    let fits: Vec<Fit> = (0..px.len()).map(|i| c.fit(i)).collect();
+    let s = config::load();
+    let sn = snap();
+    let urls: Vec<Upstream> = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).collect();
+    // снимок моста относится к этим прокси, только если список совпал (после правки мост перечитает настройки)
+    let live: Vec<Option<&crate::core::ProxySnap>> = urls.iter().enumerate().map(|(i, u)| {
+        sn.as_ref().and_then(|x| x.proxies.get(i)).filter(|p| p.label == u.label())
+    }).collect();
     let g = GUARD.with(|g| g.borrow().clone());
     let env_on = envvar::ours(s.port);
     let guard_ok = !g.known || (g.on && g.verified != Some(false) && !g.stale);
-    let st = status(guard_ok, env_on);
+    let st = status(sn.as_ref(), urls.len(), guard_ok, env_on);
 
     a.set_level(st.level);
     a.set_headline(st.headline.into());
     a.set_detail(st.detail.into());
-    let ip = s.locked_ip.clone().or_else(|| px.first().and_then(|p| p.exit_ip.clone())).unwrap_or_default();
-    let country = px.iter().find(|p| p.exit_ip.as_deref() == Some(ip.as_str())).and_then(|p| p.country.clone());
+    let ip = s.locked_ip.clone().or_else(|| live.first().copied().flatten().and_then(|p| p.exit_ip.clone())).unwrap_or_default();
+    let country = live.iter().flatten().find(|p| p.exit_ip.as_deref() == Some(ip.as_str())).and_then(|p| p.country.clone());
     let pin = if s.locked_ip.is_some() { "закреплён за Claude" } else { "ещё не закреплён" };
     a.set_ip(ip.clone().into());
     a.set_ip_note(if ip.is_empty() { String::new() } else { match country { Some(cn) => format!("{cn}, {pin}"), None => pin.to_string() } }.into());
     a.set_port(s.port.to_string().into());
-    let (vpn, wk) = match &way {
-        Some(crate::path::Way::Around { vpn, .. }) => (vpn.clone(), 1),
-        Some(crate::path::Way::Through { vpn }) => (vpn.clone(), 2),
-        _ => (String::new(), 0),
-    };
-    a.set_vpn(vpn.into());
-    a.set_way(wk);
-    a.set_proxy_name(cur.map(title).unwrap_or_default().into());
-    a.set_proxy_ok(st.level == 0 || (st.level == 1 && px.iter().any(|p| p.ok == Some(true))));
+    a.set_vpn(sn.as_ref().map(|x| x.vpn.clone()).unwrap_or_default().into());
+    a.set_way(sn.as_ref().map_or(0, |x| x.way as i32));
+    a.set_proxy_name(sn.as_ref().and_then(|x| x.current).map(title).unwrap_or_default().into());
+    a.set_proxy_ok(st.level == 0 || (st.level == 1 && live.iter().flatten().any(|p| p.ok == Some(true))));
     a.set_env_ok(env_on);
     a.set_guard_ok(g.on && !g.stale);
-    let active = c.active.load(Ordering::Relaxed) as u64;
+    let (active, bp, bd) = sn.as_ref().map_or((0, 0, 0), |x| (x.active, x.bytes_proxy, x.bytes_direct));
     a.set_conns(format!("Сейчас {}", plural(active, "соединение", "соединения", "соединений")).into());
-    a.set_traffic(format!("через прокси {}, напрямую {}", bytes(c.bytes_proxy.load(Ordering::Relaxed)), bytes(c.bytes_direct.load(Ordering::Relaxed))).into());
+    a.set_traffic(format!("через прокси {}, напрямую {}", bytes(bp), bytes(bd)).into());
 
     // прокси
-    let rows: Vec<ProxyRow> = px.iter().enumerate().map(|(i, p)| {
-        let state = match (p.ok, &fits[i]) { (Some(false), _) => "down", (_, Fit::OtherIp) => "other", (Some(true), _) => "ok", _ => "unknown" };
+    let rows: Vec<ProxyRow> = urls.iter().zip(&live).enumerate().map(|(i, (u, p))| {
+        let (ok, fit) = p.map_or((None, 1), |p| (p.ok, p.fit));
+        let state = match (ok, fit) { (Some(false), _) => "down", (_, 2) => "other", (Some(true), _) => "ok", _ => "unknown" };
         let note = match state {
-            "down" => p.error.clone().unwrap_or_else(|| "Не отвечает".into()),
+            "down" => p.and_then(|p| p.error.clone()).unwrap_or_else(|| "Не отвечает".into()),
             "other" if s.allow_other_ip => "Выходит с другого IP. Разрешено как крайний случай".into(),
             "other" => "Выходит с другого IP, Claude через него не идёт".into(),
             "unknown" => "Ещё не проверен".into(),
             _ => String::new(),
         };
+        let pf = |f: fn(&crate::core::ProxySnap) -> Option<String>| p.and_then(f).unwrap_or_default();
         ProxyRow {
-            title: title(i).into(), label: p.up.label().into(),
-            ip: p.exit_ip.clone().unwrap_or_default().into(), country: p.country.clone().unwrap_or_default().into(),
-            ms: p.latency_ms.map(|m| format!("{m} мс")).unwrap_or_default().into(),
-            state: state.into(), note: note.into(), way: p.way.as_ref().map(|w| w.text()).unwrap_or_default().into(),
-            active: cur == Some(i),
+            title: title(i).into(), label: u.label().into(),
+            ip: pf(|p| p.exit_ip.clone()).into(), country: pf(|p| p.country.clone()).into(),
+            ms: pf(|p| p.latency_ms.map(|m| format!("{m} мс"))).into(),
+            state: state.into(), note: note.into(), way: pf(|p| p.way.clone()).into(),
+            active: sn.as_ref().and_then(|x| x.current) == Some(i),
         }
     }).collect();
     a.set_proxies(model(rows));
-    a.set_checking(c.checking.load(Ordering::Relaxed));
+    a.set_checking(sn.as_ref().is_some_and(|x| x.checking));
     a.set_can_import(!config::clod_helper_proxies().is_empty());
     a.set_allow_other_ip(s.allow_other_ip);
     a.set_locked_ip(s.locked_ip.clone().unwrap_or_default().into());
@@ -269,17 +305,112 @@ fn fill(w: &MainWindow) {
     a.set_archive_progress(if pr.total > 0 { pr.done as f32 / pr.total as f32 } else { 0.0 });
     a.set_archive_msg(t.archive_msg.into());
 
-    // журнал
+    // журнал: общий файл, туда пишут и окно, и мост
     let ev: Vec<EventRow> = journal::list().into_iter().map(|e| EventRow {
         time: e.time.into(), text: e.text.into(),
         level: match e.level { Level::Info => 0, Level::Good => 1, Level::Warn => 2, Level::Bad => 3 },
     }).collect();
     a.set_events(model(ev));
-    let hs: Vec<HostRow> = lock(&c.hosts).iter().map(|h| HostRow { host: h.host.clone().into(), via: h.via_proxy, count: h.count as i32, ago: ago(h.at.elapsed()).into() }).collect();
+    let hs: Vec<HostRow> = sn.as_ref().map(|x| x.hosts.iter().map(|h| HostRow {
+        host: h.host.clone().into(), via: h.via_proxy, count: h.count as i32, ago: ago(h.secs_ago).into(),
+    }).collect()).unwrap_or_default();
     a.set_hosts(model(hs));
 
-    a.set_version(env!("CARGO_PKG_VERSION").into());
+    // мост и обновления
+    let u = UPD.with(|u| u.borrow().clone());
+    a.set_bridge_up(sn.is_some());
+    a.set_bridge_text(match (&sn, &u.bridge_waits) {
+        (None, _) => "Не запущен: Claude без сети".to_string(),
+        (Some(x), Some(v)) => format!("Версия {}, порт {}. Обновится до {v}, когда Claude будет закрыт", x.version, x.port),
+        (Some(x), None) => format!("Работает отдельно от окна: версия {}, порт {}", x.version, x.port),
+    }.into());
+    a.set_update_busy(u.busy);
+    a.set_update_ready(u.ready.is_some());
+    a.set_auto_update(s.auto_update);
+    a.set_dev_build(!can_update());
+    a.set_update_text(if !can_update() { "Обновляется только установленная копия".to_string() }
+        else if let Some(v) = &u.ready { format!("Версия {v} скачана. Перезапуск займёт секунду, мост не прервётся") }
+        else if !u.text.is_empty() { u.text.clone() }
+        else if s.auto_update { "Проверяю сам раз в 6 часов и ставлю тихо".to_string() }
+        else { "Автообновление выключено".to_string() }.into());
+
+    a.set_version(VERSION.into());
     a.set_autostart(s.autostart);
+}
+
+// ─── обновление ──────────────────────────────────────────────────
+
+fn upd(f: impl FnOnce(&mut UpdateInfo)) {
+    UPD.with(|u| f(&mut u.borrow_mut()));
+    if let Some(w) = win() { fill(&w); }
+}
+
+/// Проверить релиз, скачать, сверить SHA-256 и положить на место exe. Само окно перезапускается,
+/// когда оно скрыто (иначе — кнопкой); мост — отдельно, когда Claude закрыт.
+fn check_update() {
+    if !can_update() || UPD.with(|u| { let u = u.borrow(); u.busy || u.ready.is_some() }) { return; }
+    upd(|u| { u.busy = true; u.text = "Проверяю…".into(); });
+    let exe = exe();
+    std::thread::spawn(move || {
+        let r = (|| -> Result<Option<String>, String> {
+            let Some(rel) = update::latest()? else { return Ok(None) };
+            if !update::is_newer(&rel.version, VERSION) { return Ok(None); }
+            let (Some(url), Some(digest)) = (&rel.exe_url, &rel.digest) else { return Err(format!("в релизе {} нет exe или его SHA-256", rel.version)) };
+            let v = rel.version.clone();
+            later({ let v = v.clone(); move || upd(|u| u.text = format!("Скачиваю {v}…")) });
+            let bytes = update::https_get(url, |_, _| {})?;
+            update::verify(&bytes, digest)?;
+            update::swap_in(&exe, &bytes)?;
+            Ok(Some(v))
+        })();
+        let when = journal::now();
+        later(move || {
+            match r {
+                Ok(Some(v)) => {
+                    journal::add(Level::Good, format!("Скачана версия {v}"));
+                    upd(|u| { u.busy = false; u.ready = Some(v.clone()); u.text.clear(); });
+                    let hidden = win().is_none_or(|w| !w.window().is_visible());
+                    if hidden { restart(true); }
+                }
+                Ok(None) => upd(|u| { u.busy = false; u.text = format!("Версия {VERSION}, последняя. Проверено в {}", &when[..5.min(when.len())]); }),
+                Err(e) => {
+                    journal::add(Level::Warn, format!("Обновление не удалось: {e}"));
+                    upd(|u| { u.busy = false; u.text = format!("Не удалось: {e}"); });
+                }
+            }
+        });
+    });
+}
+
+/// Запустить новую версию и выйти. Мост не трогаем: он живёт своим процессом.
+fn restart(hidden: bool) {
+    let mut c = std::process::Command::new(exe());
+    c.arg("--after");
+    if hidden { c.arg("--tray"); }
+    match c.spawn() {
+        Ok(_) => tray::exit_now(),
+        Err(e) => journal::add(Level::Bad, format!("Новая версия не запустилась: {e}")),
+    }
+}
+
+/// Мост старее окна — перезапустить его новой копией, но только когда Claude закрыт:
+/// перезапуск рвёт соединения, а посреди ответа это хуже, чем подождать.
+fn maybe_update_bridge() {
+    let Some(sn) = snap() else { return };
+    if !update::is_newer(VERSION, &sn.version) {
+        UPD.with(|u| u.borrow_mut().bridge_waits = None);
+        return;
+    }
+    UPD.with(|u| u.borrow_mut().bridge_waits = Some(VERSION.into()));
+    std::thread::spawn(move || {
+        let r = wipe::running();
+        if r.desktop_running || r.cli_running > 0 { return; }
+        link::stop();
+        match link::start() {
+            Ok(()) => journal::add(Level::Good, format!("Мост обновлён: {} → {VERSION}", sn.version)),
+            Err(e) => journal::add(Level::Bad, e),
+        }
+    });
 }
 
 // ─── фон ─────────────────────────────────────────────────────────
@@ -290,7 +421,7 @@ fn refresh_guard() {
         let udp = guard::exists(guard::RULE_UDP);
         let verified = guard::verified();
         let exe = claude_app::exe();
-        let saved = lock(&core().settings).guard_exe.clone();
+        let saved = config::load().guard_exe;
         // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
         let stale = on && exe.is_some() && (exe != saved || !udp);
         later(move || {
@@ -325,18 +456,18 @@ fn explorer(p: std::path::PathBuf) {
     let _ = std::process::Command::new("explorer").arg(p).spawn();
 }
 
-fn proxies_now() -> Vec<Upstream> { lock(&core().proxies).iter().map(|p| p.up.clone()).collect() }
-
 fn set_proxies(v: Vec<Upstream>) {
-    core().set_proxies(v);
-    rt().spawn(core::check_all());
+    let urls: Vec<String> = v.iter().map(crate::core::url_of).collect();
+    config::update(|s| s.set_proxy_urls(&urls));
+    // мост перечитает настройки и сам проверит новый список
+    link::send(Cmd::Reload);
 }
 
 // ─── колбэки ─────────────────────────────────────────────────────
 
 fn wire(w: &MainWindow) {
     let a = w.global::<App>();
-    a.on_check_now(|| { rt().spawn(core::check_all()); });
+    a.on_check_now(|| { link::send(Cmd::Check); });
     a.on_add_proxy(|text| {
         let Some(w) = win() else { return };
         let mut v = proxies_now();
@@ -383,11 +514,11 @@ fn wire(w: &MainWindow) {
         set_proxies(v);
     });
     a.on_set_allow_other(|on| {
-        lock(&core().settings).allow_other_ip = on;
-        core().save();
+        config::update(|s| s.allow_other_ip = on);
+        link::send(Cmd::Reload);
         journal::add(if on { Level::Warn } else { Level::Info }, if on { "Разрешены резервы с другим IP" } else { "Резервы с другим IP запрещены" });
     });
-    a.on_relock(|| core().relock());
+    a.on_relock(|| { link::send(Cmd::Relock); });
     a.on_guard(|on| {
         GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = true; g.msg.clear(); });
         std::thread::spawn(move || {
@@ -395,8 +526,7 @@ fn wire(w: &MainWindow) {
             let exe = claude_app::exe();
             let r = guard::apply(on, exe.as_deref());
             if r.is_ok() {
-                lock(&core().settings).guard_exe = if on { exe.clone() } else { None };
-                core().save();
+                config::update(|s| s.guard_exe = if on { exe.clone() } else { None });
                 journal::add(if on { Level::Good } else { Level::Warn }, if on { "Защита в брандмауэре включена" } else { "Защита в брандмауэре снята" });
             }
             later(move || {
@@ -406,7 +536,7 @@ fn wire(w: &MainWindow) {
         });
     });
     a.on_env(|on| {
-        let port = lock(&core().settings).port;
+        let port = config::load().port;
         match envvar::set(on, port) {
             Ok(()) => journal::add(Level::Info, if on { "Claude Code направлен в мост (HTTPS_PROXY)" } else { "HTTPS_PROXY убран: Claude Code идёт мимо моста" }),
             Err(e) => journal::add(Level::Bad, e),
@@ -414,8 +544,8 @@ fn wire(w: &MainWindow) {
         if let Some(w) = win() { fill(&w); }
     });
     a.on_set_mode(|i| {
-        lock(&core().settings).mode = if i == 1 { config::Mode::All } else { config::Mode::Smart };
-        core().save();
+        config::update(|s| s.mode = if i == 1 { config::Mode::All } else { config::Mode::Smart });
+        link::send(Cmd::Reload);
         if let Some(w) = win() { fill(&w); }
     });
     a.on_scan_tools(scan_tools);
@@ -454,12 +584,11 @@ fn wire(w: &MainWindow) {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {
             Ok(p) if p >= 1024 => {
-                let old = lock(&core().settings).port;
+                let old = config::load().port;
                 if p != old {
                     let env_was = envvar::ours(old);
-                    lock(&core().settings).port = p;
-                    core().save();
-                    bridge::restart(rt(), p);
+                    config::update(|s| s.port = p);
+                    link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
                     journal::add(Level::Info, format!("Мост переехал на порт {p}"));
                 }
@@ -472,19 +601,27 @@ fn wire(w: &MainWindow) {
     });
     a.on_set_autostart(|on| {
         match winsys::set_autostart(on) {
-            Ok(()) => { lock(&core().settings).autostart = on; core().save(); }
+            Ok(()) => { config::update(|s| s.autostart = on); }
             Err(e) => journal::add(Level::Bad, format!("Автозапуск не изменён: {e}")),
         }
         if let Some(w) = win() { fill(&w); }
     });
     a.on_set_theme(|i| {
-        lock(&core().settings).dark = match i { 1 => Some(false), 2 => Some(true), _ => None };
-        core().save();
+        config::update(|s| s.dark = match i { 1 => Some(false), 2 => Some(true), _ => None });
         if let Some(w) = win() { apply_theme(&w); }
     });
+    a.on_check_update(check_update);
+    a.on_restart_now(|| restart(false));
+    a.on_set_auto_update(|on| {
+        config::update(|s| s.auto_update = on);
+        journal::add(Level::Info, if on { "Автообновление включено" } else { "Автообновление выключено" });
+        if let Some(w) = win() { fill(&w); }
+    });
+    a.on_start_bridge(|| { start_bridge(); });
     a.on_page_shown(|p| match p {
         2 => refresh_guard(),
         3 => scan_tools(),
+        5 => check_update(),
         _ => {}
     });
 }
@@ -501,5 +638,18 @@ mod tests {
         assert_eq!(plural(22, "файл", "файла", "файлов"), "22 файла");
         assert_eq!(plural(0, "файл", "файла", "файлов"), "0 файлов");
         assert_eq!(bytes(167 << 20), "167 МБ");
+    }
+
+    #[test]
+    fn bridge_down_is_offline_unless_nothing_set_up() {
+        assert_eq!(status(None, 0, true, true).level, 3);
+        assert_eq!(status(None, 1, true, true).level, 2);
+        let mut s = Snap { proxies: vec![crate::core::ProxySnap { ok: Some(true), fit: 0, ..Default::default() }], ..Default::default() };
+        assert_eq!(status(Some(&s), 1, true, true).level, 0);
+        assert_eq!(status(Some(&s), 1, false, true).level, 1);
+        s.proxies[0].fit = 2;
+        assert_eq!(status(Some(&s), 1, true, true).level, 2);
+        s.allow_other_ip = true;
+        assert_eq!(status(Some(&s), 1, true, true).level, 0);
     }
 }
