@@ -9,6 +9,7 @@ mod config;
 mod core;
 mod envvar;
 mod guard;
+mod install;
 mod journal;
 mod path;
 mod route_table;
@@ -28,6 +29,9 @@ fn main() {
         let on = args.get(1).map(String::as_str) == Some("on");
         std::process::exit(guard::apply_elevated(on, args.get(2).map(String::as_str)));
     }
+    if args.first().map(String::as_str) == Some(install::UNINSTALL_ARG) { return install::uninstall(); }
+    // скачанная копия ставит себя в «Пуск → Rusty Inc» и запускается уже оттуда
+    if install::take_over() { return; }
     let hidden = args.iter().any(|a| a == "--tray");
     ui::run(hidden);
 }

@@ -1,10 +1,32 @@
 //! Мелкие обёртки над Windows: известные папки, автозапуск, версия системы.
 use std::io;
+use std::path::PathBuf;
 use std::ptr::null_mut;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath};
+use windows_sys::core::GUID;
 
 /// Строка для WinAPI: UTF-16 с нулём на конце.
 pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+
+fn known_folder(id: &GUID) -> PathBuf {
+    let mut p = null_mut();
+    // SAFETY: p заполняет Shell, освобождаем CoTaskMemFree в любом случае (так велит MSDN)
+    unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, null_mut(), &mut p) == 0;
+        let path = if ok {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            Some(PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, len))))
+        } else { None };
+        CoTaskMemFree(p.cast());
+        path.unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()))
+    }
+}
+
+pub fn known_folder_local_appdata() -> PathBuf { known_folder(&FOLDERID_LocalAppData) }
+/// %APPDATA% от самой Windows: переменная окружения у процесса бывает странной (MSIX-песочница).
+pub fn known_folder_roaming_appdata() -> PathBuf { known_folder(&FOLDERID_RoamingAppData) }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 

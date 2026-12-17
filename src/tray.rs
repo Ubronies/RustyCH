@@ -60,6 +60,24 @@ pub fn single() -> bool {
     }
 }
 
+/// Попросить запущенную копию выйти (установка поверх, удаление) и дождаться, пока её exe освободится.
+pub fn ask_running_to_quit() {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+    // SAFETY: имя класса — строка с NUL; хэндл процесса закрываем в конце
+    unsafe {
+        let h = FindWindowW(wide(CLASS).as_ptr(), null());
+        if h.is_null() { return; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let p = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+        PostMessageW(h, WM_EXIT, 0, 0);
+        if p.is_null() { std::thread::sleep(Duration::from_secs(3)); return; }
+        // за 3 с не закрылась — зависла: завершаем сами
+        if WaitForSingleObject(p, 3000) != 0 { TerminateProcess(p, 0); WaitForSingleObject(p, 2000); }
+        CloseHandle(p);
+    }
+}
+
 /// Окно-невидимка и значок; вызывать в потоке UI. Команды приходят в `on_cmd` после текущего сообщения.
 pub fn install(on_cmd: impl Fn(TrayCmd) + 'static) {
     HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(on_cmd)));

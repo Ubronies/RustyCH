@@ -44,6 +44,9 @@ pub fn run(hidden: bool) {
     let _ = RT.set(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"));
     let settings = config::load();
     let port = settings.port;
+    if crate::install::is_installed() { crate::install::refresh_icons_if_updated(); }
+    // автозапуск указывает на текущий exe: после установки или переноса путь обновится сам
+    if settings.autostart { let _ = winsys::set_autostart(true); }
     core::init(settings);
     journal::add(Level::Info, format!("RustyCH {} запущен, мост на 127.0.0.1:{port}", env!("CARGO_PKG_VERSION")));
     bridge::restart(rt(), port);
