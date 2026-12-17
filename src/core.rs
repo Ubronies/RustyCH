@@ -1,0 +1,361 @@
+//! Сердце программы: список прокси, «закреплённый» IP, выбор прокси для соединения и проверки.
+//!
+//! Правила:
+//! - трафик Claude идёт только через прокси; ни один не ответил — соединение закрывается, напрямую нельзя;
+//! - прокси подходит, только если его выходной IP совпадает с закреплённым (или это разрешено руками);
+//! - закреплённый IP — первый проверенный IP основного прокси, его можно сменить кнопкой.
+use crate::config::{self, Settings};
+use crate::journal::{self, Level};
+use crate::path::{self, Way};
+use crate::upstream::{self, HsError, Upstream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    pub up: Upstream,
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub latency_ms: Option<u32>,
+    /// Последняя проверка: прокси пускает к Anthropic.
+    pub ok: Option<bool>,
+    pub error: Option<String>,
+    pub way: Option<Way>,
+    pub checked: Option<Instant>,
+    /// После сбоя соединения какое-то время пробуем его последним.
+    pub down_until: Option<Instant>,
+}
+
+impl Proxy {
+    fn new(up: Upstream) -> Self {
+        Proxy { up, exit_ip: None, country: None, latency_ms: None, ok: None, error: None, way: None, checked: None, down_until: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit { Yes, Unknown, OtherIp }
+
+pub struct Core {
+    pub settings: Mutex<Settings>,
+    pub proxies: Mutex<Vec<Proxy>>,
+    /// Через какой прокси (номер) шло последнее соединение Claude.
+    pub current: Mutex<Option<usize>>,
+    pub way: Mutex<Option<Way>>,
+    pub active: AtomicUsize,
+    pub bytes_proxy: AtomicU64,
+    pub bytes_direct: AtomicU64,
+    /// Соединений Claude, которые не пустили, потому что подходящего прокси не было.
+    pub held: AtomicU64,
+    pub listen_error: Mutex<Option<String>>,
+    pub checking: std::sync::atomic::AtomicBool,
+    last_vpn: Mutex<Option<String>>,
+    last_held_note: Mutex<Option<Instant>>,
+    pub hosts: Mutex<Vec<HostSeen>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostSeen { pub host: String, pub via_proxy: bool, pub count: u32, pub at: Instant }
+
+static CORE: OnceLock<Arc<Core>> = OnceLock::new();
+
+pub fn core() -> &'static Arc<Core> { CORE.get().expect("core::init не вызван") }
+
+pub fn init(s: Settings) -> &'static Arc<Core> {
+    let proxies = s.proxy_urls().iter().filter_map(|u| Upstream::parse(u).ok()).map(Proxy::new).collect();
+    CORE.get_or_init(|| Arc::new(Core {
+        settings: Mutex::new(s),
+        proxies: Mutex::new(proxies),
+        current: Mutex::new(None),
+        way: Mutex::new(None),
+        active: AtomicUsize::new(0),
+        bytes_proxy: AtomicU64::new(0),
+        bytes_direct: AtomicU64::new(0),
+        held: AtomicU64::new(0),
+        listen_error: Mutex::new(None),
+        checking: std::sync::atomic::AtomicBool::new(false),
+        last_vpn: Mutex::new(None),
+        last_held_note: Mutex::new(None),
+        hosts: Mutex::new(Vec::new()),
+    }))
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+impl Core {
+    pub fn fit(&self, i: usize) -> Fit {
+        let s = lock(&self.settings);
+        let p = lock(&self.proxies);
+        let Some(p) = p.get(i) else { return Fit::OtherIp };
+        match (&s.locked_ip, &p.exit_ip) {
+            (Some(l), Some(ip)) if l == ip => Fit::Yes,
+            (Some(_), Some(_)) => Fit::OtherIp,
+            (None, Some(_)) if i == 0 => Fit::Yes,
+            _ => Fit::Unknown,
+        }
+    }
+
+    /// Можно ли пускать Claude через прокси `i`. Непроверенный — только основной (до первой проверки).
+    fn usable(&self, i: usize) -> bool {
+        match self.fit(i) {
+            Fit::Yes => true,
+            Fit::Unknown => i == 0,
+            Fit::OtherIp => lock(&self.settings).allow_other_ip,
+        }
+    }
+
+    /// Очерёдность: подходящие по порядку списка, а «упавшие недавно» — в конец.
+    fn order(&self) -> Vec<usize> {
+        let n = lock(&self.proxies).len();
+        let now = Instant::now();
+        let mut v: Vec<usize> = (0..n).filter(|&i| self.usable(i)).collect();
+        let p = lock(&self.proxies);
+        v.sort_by_key(|&i| p[i].down_until.is_some_and(|t| t > now));
+        v
+    }
+
+    pub fn note_host(&self, host: &str, via_proxy: bool) {
+        let mut h = lock(&self.hosts);
+        if let Some(e) = h.iter_mut().find(|e| e.host == host) { e.count += 1; e.at = Instant::now(); e.via_proxy = via_proxy; }
+        else { h.push(HostSeen { host: host.to_string(), via_proxy, count: 1, at: Instant::now() }); }
+        h.sort_by(|a, b| b.at.cmp(&a.at));
+        h.truncate(60);
+    }
+
+    /// Туннель к `host:port` через прокси (по правилам выше). Ошибка — пускать нельзя.
+    pub async fn open(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        let order = self.order();
+        let mut last = String::from("нет подходящего прокси");
+        for i in order {
+            let up = lock(&self.proxies)[i].up.clone();
+            match tunnel(&up, host, port).await {
+                Ok((s, way)) => {
+                    self.switched_to(i, way);
+                    return Ok(s);
+                }
+                Err(e) => {
+                    if let Some(p) = lock(&self.proxies).get_mut(i) {
+                        p.down_until = Some(Instant::now() + Duration::from_secs(30));
+                        p.error = Some(e.to_string());
+                    }
+                    last = e.to_string();
+                }
+            }
+        }
+        self.held.fetch_add(1, Ordering::Relaxed);
+        let mut t = lock(&self.last_held_note);
+        if t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            *t = Some(Instant::now());
+            journal::add(Level::Bad, format!("Claude без сети: ни один подходящий прокси не ответил ({last}). Напрямую не пускаю."));
+        }
+        Err(last)
+    }
+
+    fn switched_to(&self, i: usize, way: Way) {
+        let prev = lock(&self.current).replace(i);
+        if prev != Some(i) {
+            let label = lock(&self.proxies)[i].up.label();
+            match (prev, i) {
+                (None, _) => {}
+                (_, 0) => journal::add(Level::Good, format!("Вернулся на основной прокси ({label})")),
+                _ => journal::add(Level::Warn, format!("Основной не отвечает — перешёл на резерв {i} ({label})")),
+            }
+        }
+        let prev_way = lock(&self.way).replace(way.clone());
+        if prev_way.as_ref() != Some(&way) {
+            let lvl = if matches!(way, Way::Through { .. }) { Level::Warn } else { Level::Info };
+            journal::add(lvl, format!("Путь до прокси: {}", way.text().to_lowercase()));
+        }
+    }
+
+    pub fn save(&self) {
+        let mut s = lock(&self.settings).clone();
+        let urls: Vec<String> = lock(&self.proxies).iter().map(|p| url_of(&p.up)).collect();
+        s.set_proxy_urls(&urls);
+        *lock(&self.settings) = s.clone();
+        if let Err(e) = config::save(&s) { journal::add(Level::Bad, format!("Не сохранил настройки: {e}")); }
+    }
+
+    pub fn set_proxies(&self, ups: Vec<Upstream>) {
+        let old = lock(&self.proxies).clone();
+        // проверки уже знакомых прокси не теряем
+        let new = ups.into_iter().map(|u| old.iter().find(|p| p.up == u).cloned().unwrap_or_else(|| Proxy::new(u))).collect();
+        *lock(&self.proxies) = new;
+        *lock(&self.current) = None;
+        self.save();
+    }
+
+    /// Закрепить IP, с которым сейчас выходит основной прокси.
+    pub fn relock(&self) {
+        let ip = lock(&self.proxies).first().and_then(|p| p.exit_ip.clone());
+        if let Some(ip) = ip {
+            lock(&self.settings).locked_ip = Some(ip.clone());
+            self.save();
+            journal::add(Level::Info, format!("Закреплён IP {ip}"));
+        }
+    }
+}
+
+/// Строка прокси обратно (для хранения).
+pub fn url_of(u: &Upstream) -> String {
+    let scheme = match u.kind { upstream::Kind::Http => "http", upstream::Kind::Socks5 => "socks5" };
+    let esc = |s: &str| s.replace('%', "%25").replace('@', "%40").replace(':', "%3A");
+    let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
+    if u.user.is_empty() { format!("{scheme}://{host}:{}", u.port) }
+    else { format!("{scheme}://{}:{}@{host}:{}", esc(&u.user), esc(&u.pass), u.port) }
+}
+
+async fn tunnel(up: &Upstream, host: &str, port: u16) -> Result<(TcpStream, Way), HsError> {
+    let (mut s, way) = path::connect(&up.host, up.port).await.map_err(|e| HsError::Net(format!("до прокси не дошёл: {e}")))?;
+    upstream::handshake(&mut s, up, host, port).await?;
+    Ok((s, way))
+}
+
+// ─── Проверки ────────────────────────────────────────────────────
+
+/// GET по http через туннель к `host:80`; тело ответа.
+async fn http_get(up: &Upstream, host: &str, path: &str) -> Result<(String, Way, u32), String> {
+    let t0 = Instant::now();
+    let (mut s, way) = tunnel(up, host, 80).await.map_err(|e| e.to_string())?;
+    let ms = t0.elapsed().as_millis() as u32;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.take(64 * 1024).read_to_end(&mut buf)).await
+        .map_err(|_| "сайт проверки не ответил".to_string())?.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("пустой ответ")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(format!("сайт проверки ответил: {}", head.lines().next().unwrap_or("")));
+    }
+    // shortcut: chunked не разбираем — берём первую строку, похожую на IP / JSON
+    Ok((body.to_string(), way, ms))
+}
+
+fn pick_ip(body: &str) -> Option<String> {
+    body.split(|c: char| c.is_whitespace()).find_map(|w| w.trim().parse::<std::net::IpAddr>().ok()).map(|ip| ip.to_string())
+}
+
+async fn exit_ip(up: &Upstream) -> Result<(String, Way, u32), String> {
+    let mut last = String::new();
+    for (host, path) in [("api.ipify.org", "/"), ("icanhazip.com", "/"), ("ifconfig.me", "/ip")] {
+        match http_get(up, host, path).await {
+            Ok((body, way, ms)) => match pick_ip(&body) { Some(ip) => return Ok((ip, way, ms)), None => last = "сайт проверки не дал IP".into() },
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn country(up: &Upstream, ip: &str) -> Option<String> {
+    let (body, _, _) = http_get(up, "ip-api.com", &format!("/json/{ip}?fields=country&lang=ru")).await.ok()?;
+    let start = body.find('{')?;
+    let v: serde_json::Value = serde_json::from_str(body[start..].trim_end_matches(|c| c != '}')).ok()?;
+    v["country"].as_str().map(String::from)
+}
+
+async fn check_one(i: usize) {
+    let c = core();
+    let Some(up) = lock(&c.proxies).get(i).map(|p| p.up.clone()) else { return };
+    let res = exit_ip(&up).await;
+    // до Anthropic: прокси открывает туннель на api.anthropic.com:443 (TLS не нужен — проверяем путь)
+    let anth = match &res {
+        Ok(_) => tunnel(&up, "api.anthropic.com", 443).await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.clone()),
+    };
+    let known_country = lock(&c.proxies).get(i).and_then(|p| p.country.clone().zip(p.exit_ip.clone()));
+    let ctry = match &res {
+        Ok((ip, _, _)) => match known_country { Some((ct, kip)) if &kip == ip => Some(ct), _ => country(&up, ip).await },
+        Err(_) => None,
+    };
+    let label = up.label();
+    let mut lock_now = None;
+    {
+        let mut ps = lock(&c.proxies);
+        let Some(p) = ps.get_mut(i) else { return };
+        if p.up != up { return; } // список поменяли во время проверки
+        p.checked = Some(Instant::now());
+        match &res {
+            Ok((ip, way, ms)) => {
+                if let Some(old) = &p.exit_ip && old != ip {
+                    journal::add(Level::Warn, format!("У прокси {label} сменился выходной IP: {old} → {ip}"));
+                }
+                p.exit_ip = Some(ip.clone());
+                p.latency_ms = Some(*ms);
+                p.way = Some(way.clone());
+                p.country = ctry;
+                if i == 0 { lock_now = Some(ip.clone()); }
+            }
+            Err(_) => { p.latency_ms = None; }
+        }
+        let was = p.ok;
+        p.ok = Some(anth.is_ok());
+        p.error = anth.as_ref().err().cloned();
+        if anth.is_ok() { p.down_until = None; }
+        match (was, anth.is_ok()) {
+            (Some(true), false) => journal::add(Level::Bad, format!("Прокси {label} перестал отвечать: {}", p.error.clone().unwrap_or_default())),
+            (Some(false), true) => journal::add(Level::Good, format!("Прокси {label} снова работает")),
+            (None, false) => journal::add(Level::Warn, format!("Прокси {label} не отвечает: {}", p.error.clone().unwrap_or_default())),
+            _ => {}
+        }
+    }
+    // первый проверенный IP основного — закрепляем
+    if let Some(ip) = lock_now {
+        let first = lock(&c.settings).locked_ip.is_none();
+        if first {
+            lock(&c.settings).locked_ip = Some(ip.clone());
+            c.save();
+            journal::add(Level::Good, format!("Claude закреплён за IP {ip}"));
+        }
+    }
+    if c.fit(i) == Fit::OtherIp {
+        let (ip, locked) = (lock(&c.proxies)[i].exit_ip.clone().unwrap_or_default(), lock(&c.settings).locked_ip.clone().unwrap_or_default());
+        journal::add(Level::Warn, format!("Прокси {label} выходит с {ip}, а закреплён {locked} — Claude через него не пускаю"));
+    }
+}
+
+/// Проверить все прокси сейчас (параллельно).
+pub async fn check_all() {
+    let c = core();
+    if c.checking.swap(true, Ordering::SeqCst) { return; }
+    let n = lock(&c.proxies).len();
+    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(check_one(i))).collect();
+    for t in tasks { let _ = t.await; }
+    c.checking.store(false, Ordering::SeqCst);
+}
+
+/// Фон: проверки раз в минуту, VPN — раз в 5 с.
+pub async fn watch() {
+    let mut tick = 0u32;
+    loop {
+        if tick.is_multiple_of(12) { check_all().await; }
+        let vpn = tokio::task::spawn_blocking(path::vpn).await.ok().flatten().map(|b| b.tunnel);
+        let c = core();
+        let prev = std::mem::replace(&mut *lock(&c.last_vpn), vpn.clone());
+        if prev != vpn {
+            match &vpn {
+                Some(v) => journal::add(Level::Info, format!("Включился VPN «{v}» — веду Claude к прокси мимо него")),
+                None if prev.is_some() => journal::add(Level::Info, "VPN выключен — к прокси напрямую"),
+                None => {}
+            }
+            if tick > 0 { tokio::spawn(check_all()); }
+        }
+        tick += 1;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_roundtrip_and_ip_pick() {
+        let u = Upstream::parse("socks5://us%40er:p:ss@1.2.3.4:1080").unwrap();
+        assert_eq!(Upstream::parse(&url_of(&u)).unwrap(), u);
+        assert_eq!(pick_ip("203.0.113.7\n").as_deref(), Some("203.0.113.7"));
+        assert_eq!(pick_ip("<html>"), None);
+    }
+}

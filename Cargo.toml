@@ -1,0 +1,48 @@
+[package]
+name = "rustych"
+version = "0.1.0"
+edition = "2024"
+description = "Rusty Clod Helper: мост-прокси для Claude — один IP, обход VPN, блокировка Anthropic мимо прокси"
+license = "MIT"
+
+[[bin]]
+name = "RustyCH"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+socket2 = { version = "0.6", features = ["all"] }
+base64 = "0.22"
+dirs = "5"
+# очистка Claude (перенесена из Clod Helper): процессы и архив чатов
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software", "renderer-femtovg"] }
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Credentials",
+    "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Com",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
+]
+
+[build-dependencies]
+slint-build = "1.19"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

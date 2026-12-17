@@ -1,0 +1,840 @@
+// The controls the window needs, drawn the Windows 11 way: layered cards with a hairline
+// stroke, a segmented selector, a slider with a ringed thumb, radio buttons, toggle switches,
+// thin progress bars.
+
+import { Theme } from "theme.slint";
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-family: Theme.font;
+    font-size: Theme.body;
+    vertical-alignment: center;
+}
+
+export component Caption inherits Text {
+    color: Theme.secondary;
+    font-family: Theme.font;
+    font-size: Theme.caption;
+    wrap: word-wrap;
+}
+
+export component Heading inherits Text {
+    color: Theme.text;
+    font-family: Theme.display-font;
+    font-size: Theme.body-strong;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+export component Icon inherits Text {
+    in property <string> glyph;
+    text: glyph;
+    color: Theme.text;
+    font-family: Theme.icons;
+    font-size: 16px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+    drop-shadow-blur: 8px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: Theme.card-shadow;
+}
+
+export component Link inherits Text {
+    in property <bool> enabled: true;
+    callback clicked;
+    color: !enabled ? Theme.tertiary : area.has-hover ? Theme.accent-hover : Theme.accent;
+    font-family: Theme.font;
+    font-size: Theme.body;
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Equal segments in a framed strip; the chosen one is an accent pill that slides over.
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> selected;
+    in property <length> segment-width: 96px;
+    in property <bool> enabled: true;
+    // controlled: the owner sets `selected` itself on `changed` (a binding to a model then holds)
+    in property <bool> controlled: false;
+    // per-option switch-off; shorter than `options` means the rest stay on
+    in property <[bool]> disabled;
+    callback changed(int);
+    opacity: enabled ? 1 : 0.45;
+
+    width: segment-width * options.length + 6px;
+    height: 32px;
+    border-radius: Theme.radius-control + 2px;
+    background: Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+
+    if root.selected >= 0: Rectangle {
+        x: 3px + root.selected * root.segment-width;
+        y: 3px;
+        width: root.segment-width;
+        height: root.height - 6px;
+        border-radius: Theme.radius-control;
+        background: Theme.accent;
+        animate x { duration: Theme.normal; easing: cubic-bezier(0, 0, 0, 1); }
+    }
+
+    for option[i] in root.options: Rectangle {
+        x: 3px + i * root.segment-width;
+        y: 3px;
+        width: root.segment-width;
+        height: root.height - 6px;
+        border-radius: Theme.radius-control;
+        background: i != root.selected && !off && area.has-hover ? Theme.subtle : transparent;
+        property <bool> off: i < root.disabled.length && root.disabled[i];
+        Text {
+            text: option;
+            color: i == root.selected ? Theme.on-accent : off ? Theme.tertiary : Theme.text;
+            font-family: Theme.font;
+            font-size: Theme.body;
+            font-weight: i == root.selected ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        area := TouchArea {
+            enabled: root.enabled && !off;
+            mouse-cursor: off ? default : pointer;
+            clicked => {
+                if i != root.selected {
+                    if !root.controlled { root.selected = i; }
+                    root.changed(i);
+                }
+            }
+        }
+    }
+}
+
+// Fluent slider: thin track, accent fill, a round thumb with an accent core that grows on hover.
+export component Slider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 5;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    in property <bool> controlled: false;
+    // a colour slider: a thick track painted with `paint`, the knob showing `knob`
+    in property <bool> painted: false;
+    in property <brush> paint;
+    in property <color> knob: Theme.accent;
+    callback moved(float);
+    callback released(float);
+
+    height: 24px;
+    opacity: enabled ? 1 : 0.45;
+    property <float> share: (value - minimum) / (maximum - minimum);
+
+    if !root.painted: Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+    if root.painted: Rectangle {
+        y: (parent.height - 12px) / 2;
+        height: 12px;
+        border-radius: 6px;
+        background: root.paint;
+        border-width: 1px;
+        border-color: Theme.control-stroke;
+    }
+    if !root.painted: Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        width: (root.width - 20px) * root.share + 10px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: (root.width - 20px) * root.share;
+        y: (parent.height - 20px) / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: Theme.thumb;
+        border-width: 1px;
+        border-color: Theme.control-stroke;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000026;
+        Rectangle {
+            width: area.pressed ? 10px : area.has-hover ? 14px : 12px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: root.painted ? root.knob : Theme.accent;
+            animate width { duration: Theme.quick; easing: ease-out; }
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        function pick(x: length) {
+            let raw = root.minimum + max(0, min(1, (x - 10px) / (root.width - 20px))) * (root.maximum - root.minimum);
+            let snapped = round(raw / root.step) * root.step;
+            if snapped != root.value {
+                if !root.controlled { root.value = snapped; }
+                root.moved(snapped);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { self.pick(self.mouse-x); }
+            if e.kind == PointerEventKind.up { root.released(root.value); }
+        }
+        moved => {
+            if self.pressed { self.pick(self.mouse-x); }
+        }
+    }
+}
+
+// A radio row: the Fluent ring, a title and an optional description; the whole row is clickable.
+export component RadioRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: description == "" ? 32px : 46px;
+    opacity: enabled ? 1 : 0.5;
+    border-radius: Theme.radius-control;
+    background: area.has-hover && !checked ? Theme.subtle : transparent;
+
+    Rectangle {
+        x: 8px;
+        y: root.description == "" ? (parent.height - 20px) / 2 : 5px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.checked ? Theme.accent : Theme.control;
+        border-width: root.checked ? 0 : 1px;
+        border-color: Theme.strong-stroke;
+        Rectangle {
+            width: root.checked ? (area.has-hover ? 10px : 8px) : 0;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Theme.on-accent;
+            animate width { duration: Theme.quick; easing: ease-out; }
+        }
+    }
+    VerticalLayout {
+        x: 38px;
+        width: parent.width - 46px;
+        padding-top: root.description == "" ? 0 : 4px;
+        alignment: root.description == "" ? center : start;
+        spacing: 1px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-family: Theme.font;
+            font-size: Theme.body;
+            font-weight: root.checked ? 600 : 400;
+        }
+        if root.description != "": Caption { text: root.description; wrap: no-wrap; overflow: elide; }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fluent toggle switch: a pill with a knob that slides and stretches while pressed.
+export component Toggle inherits Rectangle {
+    in-out property <bool> on;
+    in property <bool> enabled: true;
+    in property <bool> controlled: false;
+    callback toggled(bool);
+
+    opacity: enabled ? 1 : 0.45;
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    // a disabled switch that is on is grey, not pale blue: pale blue read as "on and working"
+    background: on ? (enabled ? Theme.accent : Theme.strong-stroke) : Theme.control;
+    border-width: on ? 0 : 1px;
+    border-color: Theme.strong-stroke;
+    animate background { duration: Theme.quick; }
+
+    Rectangle {
+        property <length> size: area.pressed ? 14px : area.has-hover ? 14px : 12px;
+        width: area.pressed ? 17px : self.size;
+        height: self.size;
+        x: root.on ? root.width - self.width - 4px : 4px;
+        y: (root.height - self.height) / 2;
+        border-radius: self.height / 2;
+        background: root.on ? Theme.on-accent : Theme.strong-stroke;
+        animate x, width { duration: Theme.quick; easing: ease-out; }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if root.controlled {
+                root.toggled(!root.on);
+            } else {
+                root.on = !root.on;
+                root.toggled(root.on);
+            }
+        }
+    }
+}
+
+// A thin progress bar, 0..1.
+export component Bar inherits Rectangle {
+    in property <float> value;
+    in property <color> tint: Theme.accent;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.track;
+    Rectangle {
+        x: 0;
+        width: parent.width * max(0, min(1, root.value));
+        height: parent.height;
+        border-radius: 2px;
+        background: root.tint;
+        animate width { duration: 400ms; easing: ease-out; }
+    }
+}
+
+// A dot and a word, for chart legends.
+export component Legend inherits HorizontalLayout {
+    in property <color> tint;
+    in property <string> text;
+    spacing: 6px;
+    alignment: start;
+    Rectangle {
+        width: 8px;
+        height: 8px;
+        y: (parent.height - 8px) / 2;
+        border-radius: 4px;
+        background: root.tint;
+    }
+    Caption {
+        text: root.text;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+}
+
+// A pill with a status dot and a line of text, for the top right of a page.
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> dot: Theme.accent;
+    height: 30px;
+    border-radius: 15px;
+    background: Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 8px;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - 8px) / 2;
+            border-radius: 4px;
+            background: root.dot;
+        }
+        Caption {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+}
+
+// A label, an icon in front and a value on the right: for lists of readings.
+export component ReadingRow inherits HorizontalLayout {
+    in property <string> glyph;
+    in property <string> label;
+    in property <string> value;
+    in property <string> note;
+    in property <bool> bad;
+    spacing: 10px;
+    height: 34px;
+    Icon {
+        glyph: root.glyph;
+        width: 18px;
+        color: Theme.secondary;
+        font-size: 15px;
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Label { text: root.label; }
+        if root.note != "": Caption { text: root.note; wrap: no-wrap; overflow: elide; }
+    }
+    Text {
+        text: root.value;
+        color: root.bad ? Theme.red : Theme.text;
+        font-family: Theme.font;
+        font-size: Theme.body;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+// A Fluent button: a framed control, or the accent one for the page's main action.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <string> glyph; // optional Segoe Fluent icon before the text
+    callback clicked;
+    height: 32px;
+    min-width: row.preferred-width + 28px;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    border-radius: Theme.radius-control;
+    background: primary ? (area.pressed ? Theme.accent-hover : Theme.accent) : area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : Theme.control;
+    border-width: primary ? 0 : 1px;
+    border-color: Theme.control-stroke;
+    opacity: enabled ? 1 : 0.45;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.glyph != "": Text {
+            text: root.glyph;
+            color: root.primary ? Theme.on-accent : Theme.text;
+            font-family: Theme.icons;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.on-accent : Theme.text;
+            font-family: Theme.font;
+            font-size: Theme.body;
+            font-weight: root.primary ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A square ghost button with one Fluent glyph; `label` is what screen readers say.
+export component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : transparent;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    Text {
+        text: root.glyph;
+        color: Theme.text;
+        font-family: Theme.icons;
+        font-size: 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fluent check box; `partial` draws the dash of a half-checked group.
+export component Check inherits Rectangle {
+    in property <bool> on;
+    in property <bool> partial;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback toggled;
+    opacity: enabled ? 1 : 0.5;
+    // the root stretches to the row height in a layout; the box is centred in it
+    width: 18px;
+    min-height: 18px;
+    accessible-role: checkbox;
+    accessible-checked: on;
+    accessible-label: label;
+    accessible-action-default => { toggled(); }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        border-width: root.on || root.partial ? 0 : 1px;
+        border-color: Theme.strong-stroke;
+        background: root.on || root.partial ? (area.has-hover ? Theme.accent-hover : Theme.accent) : area.has-hover ? Theme.subtle : Theme.control;
+        Text {
+            text: root.on ? "\u{E73E}" : root.partial ? "\u{E738}" : "";
+            font-family: Theme.icons;
+            font-size: 12px;
+            color: Theme.on-accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
+    }
+}
+
+// A thin vertical rule between groups of header buttons.
+export component Divider inherits Rectangle {
+    width: 1px;
+    height: 20px;
+    background: Theme.separator;
+}
+
+// A small rounded status chip: tinted text on a faint wash of the same colour.
+export component Pill inherits Rectangle {
+    in property <string> text;
+    in property <color> tint: Theme.secondary;
+    width: t.preferred-width + 16px;
+    height: 20px;
+    border-radius: 10px;
+    background: tint.with-alpha(0.14);
+    t := Text {
+        text: root.text;
+        color: root.tint;
+        font-family: Theme.font;
+        font-size: Theme.caption;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A glyph that breathes while something loads (the software renderer cannot rotate text).
+export component Pulse inherits Text {
+    text: "\u{E895}";
+    color: Theme.accent;
+    font-family: Theme.icons;
+    font-size: 16px;
+    vertical-alignment: center;
+    opacity: 0.55 + 0.45 * sin(animation-tick() / 1ms * 0.25deg);
+    accessible-role: text;
+    accessible-label: "Загрузка";
+}
+
+// Fluent InfoBar: level glyph (or a 40 px picture), a title, an elided technical detail, an action.
+// level: "error" | "warning" | "warn" | "info" | "ok"
+export component InfoBar inherits Rectangle {
+    in property <string> level: "info";
+    in property <string> title;
+    in property <string> detail;
+    in property <image> picture;
+    in property <bool> show-picture;
+    in property <string> action;
+    in property <bool> action-enabled: true;
+    callback acted;
+    property <color> tint: level == "error" ? Theme.red : level == "warning" || level == "warn" ? Theme.orange : level == "ok" ? Theme.green : Theme.accent;
+    border-radius: Theme.radius;
+    background: tint.with-alpha(0.1);
+    border-width: 1px;
+    border-color: tint.with-alpha(0.3);
+    accessible-role: text;
+    accessible-label: title;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        if root.show-picture: Image {
+            source: root.picture;
+            width: 40px;
+            height: 40px;
+        }
+        if !root.show-picture: Text {
+            text: root.level == "error" ? "\u{EA39}" : root.level == "warning" || root.level == "warn" ? "\u{E7BA}" : root.level == "ok" ? "\u{E930}" : "\u{E946}";
+            color: root.tint;
+            font-family: Theme.icons;
+            font-size: 16px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-family: Theme.font;
+                font-size: Theme.body;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.secondary;
+                font-family: Theme.font;
+                font-size: Theme.caption;
+                wrap: word-wrap; // the router's answer must be readable in full
+            }
+        }
+        if root.action != "": VerticalLayout {
+            alignment: center;
+            Button { text: root.action; enabled: root.action-enabled; clicked => { root.acted(); } }
+        }
+    }
+}
+
+// One wizard step: a numbered accent circle (or a glyph), a display-font title, an optional status
+// chip on the right, and the step's content below.
+export component StepCard inherits Card {
+    in property <string> num;
+    in property <bool> glyph; // `num` is a Segoe Fluent glyph, not a digit
+    in property <string> title;
+    in property <string> chip;
+    in property <color> chip-tint: Theme.secondary;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: Theme.accent;
+                Text {
+                    text: root.num;
+                    color: Theme.on-accent;
+                    font-family: root.glyph ? Theme.icons : Theme.font;
+                    font-size: root.glyph ? 11px : 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Heading { text: root.title; horizontal-stretch: 1; }
+            if root.chip != "": Pill { text: root.chip; tint: root.chip-tint; }
+        }
+        @children
+    }
+}
+
+// A plan line drawn like a diff: + add (green), − remove (red), ↻ rewrite (orange), · keep (grey).
+export component DiffLine inherits HorizontalLayout {
+    in property <string> kind;
+    in property <string> text;
+    in property <bool> done; // sent: the mark becomes a green tick
+    in property <string> count; // «312/1240» on the line being sent
+    spacing: 8px;
+    // Segoe Fluent glyphs: the text font has no «↻», and «+»/«−» looked thin
+    VerticalLayout {
+        padding-top: root.kind == "keep" ? 0 : 3px;
+        Text {
+            width: 12px;
+            text: root.done ? "\u{E73E}" : root.kind == "add" ? "\u{E710}" : root.kind == "remove" ? "\u{E738}" : root.kind == "rename" ? "\u{E8AB}" : "·";
+            color: root.done || root.kind == "add" ? Theme.green : root.kind == "remove" ? Theme.red : root.kind == "rename" ? Theme.orange : Theme.tertiary;
+            font-family: root.kind == "keep" ? Theme.font : Theme.icons;
+            font-size: root.kind == "keep" ? Theme.body : 11px;
+            font-weight: root.kind == "keep" ? 700 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: top;
+        }
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: root.kind == "keep" ? Theme.tertiary : Theme.text;
+        font-family: Theme.font;
+        font-size: Theme.body;
+        wrap: word-wrap;
+    }
+    if root.count != "": Text {
+        text: root.count;
+        color: Theme.secondary;
+        font-family: Theme.font;
+        font-size: Theme.body;
+    }
+}
+
+// A drop-down list in the Fluent manner: the chosen option and a chevron; the list opens under it.
+export component ComboBox inherits Rectangle {
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback chosen(int);
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: area.has-hover ? Theme.subtle : Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    opacity: enabled ? 1 : 0.45;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.selected >= 0 && root.selected < root.options.length ? root.options[root.selected] : "—";
+            color: Theme.text;
+            font-family: Theme.font;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: "\u{E70D}";
+            color: Theme.secondary;
+            font-family: Theme.icons;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: root.width;
+        Rectangle {
+            background: Theme.card;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.control-stroke;
+            drop-shadow-blur: 12px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: Theme.card-shadow;
+        }
+        VerticalLayout {
+            padding: 4px;
+            for option[i] in root.options: Rectangle {
+                height: 30px;
+                border-radius: Theme.radius-control;
+                background: i == root.selected ? Theme.selected : item.has-hover ? Theme.subtle : transparent;
+                Rectangle {
+                    x: 0;
+                    width: 3px;
+                    height: i == root.selected ? 14px : 0;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
+                }
+                Text {
+                    x: 12px;
+                    width: parent.width - 16px;
+                    text: option;
+                    color: Theme.text;
+                    font-family: Theme.font;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                item := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if i != root.selected { root.chosen(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A one-line text box with the Fluent underline that turns accent while typing; Enter or leaving
+// the box hands the text over.
+export component TextField inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback accepted(string);
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: input.has-focus ? Theme.card : Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    opacity: enabled ? 1 : 0.45;
+    clip: true;
+    Rectangle {
+        y: parent.height - self.height;
+        height: input.has-focus ? 2px : 1px;
+        background: input.has-focus ? Theme.accent : Theme.strong-stroke;
+    }
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.text;
+        enabled: root.enabled;
+        color: Theme.text;
+        font-family: Theme.font;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => { root.accepted(self.text); }
+        changed has-focus => {
+            if !self.has-focus && self.text != root.text { root.accepted(self.text); }
+        }
+    }
+}
+
+// A one-line text box; Ctrl shortcuts also work on the Russian layout.
+export component Field inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    in property <bool> secret;
+    in property <string> placeholder;
+    in property <length> inset: 10px; // left gap for the text, room for an icon
+    callback accepted(string);
+    callback edited(string);
+    height: 34px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.strong-stroke;
+    background: Theme.card;
+    Text {
+        x: root.inset;
+        text: root.placeholder;
+        visible: ti.text == "";
+        color: Theme.tertiary;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    ti := TextInput {
+        x: root.inset;
+        width: parent.width - root.inset - 10px;
+        height: parent.height;
+        input-type: root.secret ? InputType.password : InputType.text;
+        single-line: true;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+        // RU layout: Slint sees «ф/с/м/ч» instead of a/c/v/x, so Ctrl+shortcuts are mapped here
+        key-pressed(e) => {
+            if !e.modifiers.control { return reject; }
+            if e.text == "ф" || e.text == "Ф" { self.select-all(); return accept; }
+            if e.text == "с" || e.text == "С" { self.copy(); return accept; }
+            if e.text == "м" || e.text == "М" { self.paste(); return accept; }
+            if e.text == "ч" || e.text == "Ч" { self.cut(); return accept; }
+            reject
+        }
+    }
+    TouchArea { mouse-cursor: MouseCursor.text; clicked => { ti.focus(); } }
+}

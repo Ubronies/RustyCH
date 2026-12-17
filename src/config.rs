@@ -1,0 +1,142 @@
+//! Настройки на диске: %APPDATA%\RustyCH\settings.json. Строки прокси (в них логин и пароль)
+//! хранятся зашифрованными DPAPI — расшифровать их может только этот пользователь на этом ПК.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_PORT: u16 = 1488;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Через прокси только Anthropic, остальное напрямую.
+    #[default]
+    Smart,
+    /// Всё, что пришло в мост, — через прокси.
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Settings {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Прокси по порядку: первый — основной, дальше резервы. Зашифрованы (см. `seal`).
+    #[serde(default)]
+    pub proxies: Vec<String>,
+    /// IP, с которого Claude должен выходить всегда. Пусто — запомнить первый проверенный.
+    #[serde(default)]
+    pub locked_ip: Option<String>,
+    /// Пускать через резерв с другим IP (по умолчанию нельзя: лучше без сети, чем со сменой IP).
+    #[serde(default)]
+    pub allow_other_ip: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub dark: Option<bool>,
+    /// Путь Claude.exe, на который в последний раз ставили запрет UDP (чтобы заметить обновление Claude).
+    #[serde(default)]
+    pub guard_exe: Option<String>,
+}
+
+fn default_port() -> u16 { DEFAULT_PORT }
+
+impl Settings {
+    pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, ..Default::default() } }
+
+    /// Строки прокси в открытом виде; битые (чужой ПК, другой пользователь) пропускаются.
+    pub fn proxy_urls(&self) -> Vec<String> { self.proxies.iter().filter_map(|s| unseal(s)).collect() }
+
+    pub fn set_proxy_urls(&mut self, urls: &[String]) { self.proxies = urls.iter().map(|u| seal(u)).collect(); }
+}
+
+pub fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("RustyCH")
+}
+
+fn path() -> PathBuf { dir().join("settings.json") }
+
+pub fn load() -> Settings {
+    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(Settings::fresh)
+}
+
+pub fn save(s: &Settings) -> Result<(), String> {
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    let tmp = path().with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    // через временный файл: сбой посреди записи не оставит пустые настройки
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path()).map_err(|e| e.to_string())
+}
+
+// ─── DPAPI ───────────────────────────────────────────────────────
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData};
+
+const PREFIX: &str = "dpapi:";
+
+fn crypt(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY: входной буфер живёт до конца вызова; выходной выделяет система, освобождаем LocalFree
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+        } else {
+            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+        };
+        if ok == 0 { return None; }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Some(v)
+    }
+}
+
+pub fn seal(plain: &str) -> String {
+    match crypt(plain.as_bytes(), true) {
+        Some(c) => format!("{PREFIX}{}", B64.encode(c)),
+        // shortcut: без DPAPI (урезанная система) храним как есть — лучше так, чем потерять прокси
+        None => plain.to_string(),
+    }
+}
+
+pub fn unseal(stored: &str) -> Option<String> {
+    let Some(b) = stored.strip_prefix(PREFIX) else { return Some(stored.to_string()) };
+    String::from_utf8(crypt(&B64.decode(b).ok()?, false)?).ok()
+}
+
+/// Прокси из Clod Helper (%APPDATA%\Clod Helper\settings.json): основной, его резервы, потом прочие.
+pub fn clod_helper_proxies() -> Vec<String> {
+    let p = dirs::config_dir().unwrap_or_default().join("Clod Helper").join("settings.json");
+    let Some(v) = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+        return Vec::new();
+    };
+    let strs = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |u: String| if !u.trim().is_empty() && !out.contains(&u) { out.push(u) };
+    let main = strs(&v["proxies"]);
+    if let Some(first) = main.first().cloned().or_else(|| v["proxy_url"].as_str().map(String::from)) {
+        add(first.clone());
+        for b in strs(&v["proxy_backups"][first.as_str()]) { add(b); }
+    }
+    for p in main { add(p.clone()); for b in strs(&v["proxy_backups"][p.as_str()]) { add(b); } }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_roundtrip() {
+        let s = seal("http://u:p@1.2.3.4:3128");
+        assert!(s.starts_with(PREFIX));
+        assert_eq!(unseal(&s).as_deref(), Some("http://u:p@1.2.3.4:3128"));
+        assert_eq!(unseal("plain").as_deref(), Some("plain"));
+    }
+}
