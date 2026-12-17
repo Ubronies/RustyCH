@@ -90,7 +90,6 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
-    #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -144,7 +143,6 @@ pub(crate) fn utc_offset() -> i64 {
         }
     }
     let v = (|| {
-        #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
             let (mut l, mut u) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
@@ -474,7 +472,6 @@ pub(crate) mod tests {
     /// Файл, который держит другая программа, не теряется молча: он в счётчике
     /// пропущенных (по нему очистка отказывается удалять чаты) и в README.
     #[test]
-    #[cfg(target_os = "windows")]
     fn locked_file_is_counted_as_skipped() {
         use std::os::windows::fs::OpenOptionsExt;
         let _serial = serial();

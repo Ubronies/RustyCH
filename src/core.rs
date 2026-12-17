@@ -46,6 +46,8 @@ pub struct Core {
     pub way: Mutex<Option<Way>>,
     pub listen_error: Mutex<Option<String>>,
     pub checking: std::sync::atomic::AtomicBool,
+    /// Просили проверить, пока шла проверка (например, поменяли список): после неё — ещё круг.
+    check_again: std::sync::atomic::AtomicBool,
     last_vpn: Mutex<Option<String>>,
     last_held_note: Mutex<Option<Instant>>,
     pub hosts: Mutex<Vec<HostSeen>>,
@@ -72,6 +74,7 @@ impl Core {
         way: Mutex::new(None),
         listen_error: Mutex::new(None),
         checking: std::sync::atomic::AtomicBool::new(false),
+        check_again: std::sync::atomic::AtomicBool::new(false),
         last_vpn: Mutex::new(None),
         last_held_note: Mutex::new(None),
         hosts: Mutex::new(Vec::new()),
@@ -318,10 +321,14 @@ async fn check_one(i: usize) {
 /// Проверить все прокси сейчас (параллельно).
 pub async fn check_all() {
     let c = core();
-    if c.checking.swap(true, Ordering::SeqCst) { return; }
-    let n = lock(&c.proxies).len();
-    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(check_one(i))).collect();
-    for t in tasks { let _ = t.await; }
+    if c.checking.swap(true, Ordering::SeqCst) { c.check_again.store(true, Ordering::SeqCst); return; }
+    loop {
+        c.check_again.store(false, Ordering::SeqCst);
+        let n = lock(&c.proxies).len();
+        let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(check_one(i))).collect();
+        for t in tasks { let _ = t.await; }
+        if !c.check_again.load(Ordering::SeqCst) { break; }
+    }
     c.checking.store(false, Ordering::SeqCst);
 }
 

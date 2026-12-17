@@ -83,6 +83,12 @@ export global App {
     in property <bool> archive-busy;
     in property <float> archive-progress;
     in-out property <string> archive-msg;
+    in property <[string]> clod-items;
+    in property <bool> clod-any;
+    in property <bool> clod-admin;
+    in property <bool> clod-installed;
+    in property <bool> clod-busy;
+    in property <string> clod-msg;
     // journal
     in property <[EventRow]> events;
     in property <[HostRow]> hosts;
@@ -105,6 +111,8 @@ export global App {
     callback scan-tools();
     callback wipe();
     callback archive();
+    callback clod-clean();
+    callback clod-uninstall();
     callback open-downloads();
     callback set-port(string);
     callback set-autostart(bool);
@@ -593,6 +601,35 @@ component Tools inherits VerticalLayout {
             if App.archive-msg != "": HorizontalLayout { padding-left: 62px; padding-bottom: 12px; spacing: 12px;
                 Caption { text: App.archive-msg; horizontal-stretch: 1; }
                 Link { text: "Открыть «Загрузки»"; clicked => { App.open-downloads(); } } }
+        }
+    }
+    if App.clod-any || App.clod-installed || App.clod-msg != "": Card {
+        height: c.preferred-height;
+        c := VerticalLayout {
+            Row {
+                glyph: "\u{E894}";
+                title: "Следы Clod Helper";
+                sub: App.clod-any ? "Без его моста эти настройки мешают: ведут программы в пустоту или отрезают от сети." : "Следов не осталось.";
+            }
+            if App.clod-any: VerticalLayout {
+                padding-left: 84px; padding-right: 16px; padding-bottom: 10px; spacing: 4px;
+                for l in App.clod-items: Caption { text: "– " + l; wrap: word-wrap; }
+            }
+            if App.clod-msg != "": HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; Caption { text: App.clod-msg; color: Theme.text; wrap: word-wrap; } }
+            HorizontalLayout {
+                padding: 14px; padding-top: 0px; padding-left: 62px; spacing: 10px; alignment: start;
+                if App.clod-any: Button {
+                    text: App.clod-busy ? "Убираю…" : "Убрать" + (App.clod-admin ? " (Windows спросит права)" : "");
+                    glyph: "\u{E74D}";
+                    enabled: !App.clod-busy;
+                    clicked => { App.clod-clean(); }
+                }
+                if App.clod-installed: Button {
+                    text: "Удалить программу Clod Helper";
+                    enabled: !App.clod-busy;
+                    clicked => { App.clod-uninstall(); }
+                }
+            }
         }
     }
 }

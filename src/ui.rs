@@ -8,7 +8,7 @@ use crate::tools::{export, wipe};
 use crate::tray::{self, TrayCmd};
 use crate::trayicon::{self, State};
 use crate::upstream::Upstream;
-use crate::{claude_app, config, envvar, guard, install, update, winsys};
+use crate::{claude_app, clod, config, envvar, guard, install, update, winsys};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -38,7 +38,11 @@ impl GuardInfo {
 }
 
 #[derive(Clone, Default)]
-struct ToolsInfo { scanned: bool, desktop: u64, code: u64, chats: u64, running: bool, wipe_busy: bool, wipe_msg: String, archive_busy: bool, archive_msg: String }
+struct ToolsInfo {
+    scanned: bool, desktop: u64, code: u64, chats: u64, running: bool, wipe_busy: bool, wipe_msg: String, archive_busy: bool, archive_msg: String,
+    /// следы Clod Helper (None — ещё не искали)
+    clod: Option<clod::Found>, clod_busy: bool, clod_msg: String,
+}
 
 /// Обновление: `ready` — версия уже лежит на месте exe и ждёт перезапуска.
 #[derive(Clone, Default)]
@@ -200,7 +204,8 @@ fn tick() {
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = envvar::ours(s.port);
     let guard_ok = g.ok();
-    let st = status(sn.as_ref(), s.proxies.len(), guard_ok, env_ok);
+    // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
+    let st = status(sn.as_ref(), s.upstreams().len(), guard_ok, env_ok);
     let icon = match st.level { 0 => State::Good, 2 => State::Bad, _ => State::Warn };
     if LAST_ICON.with(|l| l.replace(Some(icon))) != Some(icon) {
         tray::set_status(trayicon::render(icon, tray::icon_size()), &format!("RustyCH: {}", st.headline));
@@ -318,6 +323,13 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_archive_busy(t.archive_busy || pr.active);
     a.set_archive_progress(if pr.total > 0 { pr.done as f32 / pr.total as f32 } else { 0.0 });
     a.set_archive_msg(t.archive_msg.into());
+    let cf = t.clod.clone().unwrap_or_default();
+    a.set_clod_items(strings(&cf.items.iter().map(String::as_str).collect::<Vec<_>>()));
+    a.set_clod_any(cf.any());
+    a.set_clod_admin(cf.admin);
+    a.set_clod_installed(cf.installed);
+    a.set_clod_busy(t.clod_busy);
+    a.set_clod_msg(t.clod_msg.into());
 
     // журнал: общий файл, туда пишут и окно, и мост
     // разбор журнала (до 96 КБ) — только когда он на экране
@@ -484,6 +496,13 @@ fn scan_tools() {
     });
 }
 
+fn scan_clod() {
+    std::thread::spawn(|| {
+        let f = clod::scan();
+        later(move || tools(|t| t.clod = Some(f)));
+    });
+}
+
 fn tools(f: impl FnOnce(&mut ToolsInfo)) {
     TOOLS.with(|t| f(&mut t.borrow_mut()));
     if let Some(w) = win() { fill(&w); }
@@ -509,14 +528,17 @@ fn wire(w: &MainWindow) {
     a.on_add_proxy(|text| {
         let Some(w) = win() else { return };
         let mut v = proxies_now();
+        let before = v.len();
         let mut err = String::new();
         for line in text.split([',', ';', ' ', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
             match Upstream::parse(line) {
-                Ok(u) if v.contains(&u) => err = "Такой прокси уже есть".into(),
+                // повторы в списке пропускаем молча, остальное добавляем
+                Ok(u) if v.contains(&u) => {}
                 Ok(u) => v.push(u),
                 Err(e) => { err = e; break; }
             }
         }
+        if err.is_empty() && v.len() == before { err = "Такой прокси уже есть".into(); }
         if err.is_empty() {
             let n = v.len();
             set_proxies(v);
@@ -618,6 +640,25 @@ fn wire(w: &MainWindow) {
             later(move || tools(|t| { t.archive_busy = false; t.archive_msg = msg; }));
         });
     });
+    a.on_clod_clean(|| {
+        tools(|t| { t.clod_busy = true; t.clod_msg.clear(); });
+        std::thread::spawn(|| {
+            let r = clod::clean(config::load().port);
+            let msg = match &r {
+                Ok(f) if !f.any() => { journal::add(Level::Good, "Следы Clod Helper убраны"); "Следы Clod Helper убраны.".to_string() }
+                Ok(f) => { journal::add(Level::Warn, format!("Следы Clod Helper убраны не все: {}", f.items.join("; "))); "Убрано не всё: что осталось — в списке выше.".to_string() }
+                Err(e) => e.clone(),
+            };
+            later(move || {
+                tools(|t| { t.clod_busy = false; t.clod_msg = msg; if let Ok(f) = r { t.clod = Some(f); } });
+                // политика Desktop и переменные могли поменяться
+                refresh_guard();
+            });
+        });
+    });
+    a.on_clod_uninstall(|| {
+        if let Err(e) = clod::uninstall_program() { tools(|t| t.clod_msg = e); }
+    });
     a.on_open_downloads(|| explorer(dirs::download_dir().unwrap_or_default()));
     a.on_open_data(|| explorer(config::dir()));
     a.on_set_port(|text| {
@@ -666,7 +707,7 @@ fn wire(w: &MainWindow) {
         if let Some(w) = win() { fill(&w); }
         match p {
             2 => refresh_guard(),
-            3 => scan_tools(),
+            3 => { scan_tools(); scan_clod(); }
             5 => check_update(),
             _ => {}
         }

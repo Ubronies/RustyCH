@@ -141,11 +141,7 @@ enum Action {
     LocalState(PathBuf),
     /// ~/.claude.json: убрать аккаунт, идентификаторы и кэш сервера.
     CodeConfig(PathBuf),
-    /// macOS: запись Claude Code в Связке ключей.
-    #[allow(dead_code)]
-    Keychain(&'static str),
     /// Windows: ключ устройства Claude Desktop в TPM.
-    #[allow(dead_code)]
     TpmKey(String),
     /// Windows: запись Claude Code в Диспетчере учётных данных.
     #[allow(dead_code)]
@@ -177,9 +173,7 @@ pub struct Env {
     pub code_json_extra: Vec<PathBuf>,
     /// Временная папка: Claude Code пишет туда вывод задач и рабочие папки.
     pub temp_dir: Option<PathBuf>,
-    pub keychain: bool,
     /// Смотреть хранилища системы (TPM, Диспетчер учётных данных).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub os_stores: bool,
 }
 
@@ -416,7 +410,6 @@ fn targets(env: &Env) -> Vec<Target> {
     for (group, p) in &env.desktop_extra {
         push(*group, false, Action::Remove(p.clone()));
     }
-    #[cfg(target_os = "windows")]
     if env.os_stores {
         let (tpm, creds) = os_store_items();
         for name in tpm {
@@ -490,10 +483,6 @@ fn targets(env: &Env) -> Vec<Target> {
             }
         }
     }
-    if env.keychain {
-        push(Group::Login, true, Action::Keychain("Claude Code-credentials"));
-        push(Group::Login, true, Action::Keychain("Claude Code-device-keys"));
-    }
     // Локальные чаты - отдельная цель (группа Chats), по умолчанию не трогаем.
     for d in &env.desktop_dirs {
         for rel in DESKTOP_CHATS {
@@ -515,14 +504,12 @@ fn read_dir(d: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
 // ─── Где искать ─────────────────────────────────────────────────────
 
 /// Похожа ли папка на userData Claude Desktop (а не на папку программы).
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn looks_like_user_data(d: &Path) -> bool {
     ["Local State", "config.json", "Network", "Local Storage", "claude_desktop_config.json"]
         .iter()
         .any(|n| d.join(n).exists())
 }
 
-#[cfg(target_os = "windows")]
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
     let key = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_string();
     if !v.iter().any(|x| key(x) == key(&p)) {
@@ -534,7 +521,6 @@ pub fn env() -> Env {
     let mut e = Env { os_stores: true, temp_dir: Some(std::env::temp_dir()), ..Env::default() };
     let home = dirs::home_dir();
 
-    #[cfg(target_os = "windows")]
     {
         let local = dirs::data_local_dir();
         let roaming = dirs::data_dir();
@@ -887,7 +873,6 @@ pub fn scan_env(env: &Env) -> Scan {
                     add(t.group, t.code, b, n);
                 }
             }
-            Action::Keychain(_) => {}
             Action::TpmKey(_) | Action::Credential(_) => add(t.group, t.code, 0, 1),
             other => match json_edit(other, &ids) {
                 Edit::Write(_, n) => add(t.group, t.code, 0, n as u32),
@@ -953,7 +938,6 @@ fn count_sessions(root: &Path) -> u32 {
 
 /// Windows: ссылка или точка соединения, указывающая на папку.
 fn link_to_dir(meta: &std::fs::Metadata) -> bool {
-    #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const DIRECTORY: u32 = 0x10;
@@ -1032,7 +1016,6 @@ pub fn wipe_env(env: &Env, include_desktop: bool, include_code: bool, include_ch
                 }
                 Err(e) => res.failed.push(format!("{} - {e}", p.display())),
             },
-            Action::Keychain(service) => keychain_delete(service),
             Action::TpmKey(name) => match tpm_delete(name) {
                 Ok(()) => res.removed_items += 1,
                 Err(e) => res.failed.push(format!("Ключ устройства {name} - {e}")),
@@ -1078,17 +1061,12 @@ pub fn wipe_env(env: &Env, include_desktop: bool, include_code: bool, include_ch
     res
 }
 
-#[cfg(not(target_os = "macos"))]
-fn keychain_delete(_service: &str) {}
-
 // ─── Хранилища Windows: TPM и Диспетчер учётных данных ──────────────
 
 /// Список ключей TPM и учётных данных - не чаще раза в 30 секунд:
 /// открывать TPM на каждый скан дорого.
-#[cfg(target_os = "windows")]
 static OS_STORES: Mutex<Option<(Instant, Vec<String>, Vec<String>)>> = Mutex::new(None);
 
-#[cfg(target_os = "windows")]
 fn os_store_items() -> (Vec<String>, Vec<String>) {
     let mut cache = OS_STORES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, tpm, creds)) = cache.as_ref() {
@@ -1103,18 +1081,15 @@ fn os_store_items() -> (Vec<String>, Vec<String>) {
 }
 
 fn forget_os_stores() {
-    #[cfg(target_os = "windows")]
     {
         *OS_STORES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
-#[cfg(target_os = "windows")]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(target_os = "windows")]
 unsafe fn from_wide(p: *const u16) -> String {
     if p.is_null() {
         return String::new();
@@ -1131,7 +1106,6 @@ unsafe fn from_wide(p: *const u16) -> String {
 
 /// Ключи устройства Claude Desktop в TPM: «Claude-HwKey-device-registry-<аккаунт>[:gN]».
 /// Свой у каждого аккаунта, файлами не удаляются.
-#[cfg(target_os = "windows")]
 fn tpm_keys() -> Vec<String> {
     use windows_sys::Win32::Security::Cryptography::{
         NCryptEnumKeys, NCryptFreeBuffer, NCryptFreeObject, NCryptKeyName, NCryptOpenStorageProvider,
@@ -1163,7 +1137,6 @@ fn tpm_keys() -> Vec<String> {
     out
 }
 
-#[cfg(target_os = "windows")]
 fn tpm_delete(name: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Cryptography::{
         NCryptDeleteKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, MS_PLATFORM_CRYPTO_PROVIDER,
@@ -1192,7 +1165,6 @@ fn tpm_delete(name: &str) -> Result<(), String> {
 
 /// Записи Claude Code в Диспетчере учётных данных («Claude Code-credentials…»,
 /// «Claude Code-device-keys»). Обычно их нет: токен лежит в .credentials.json.
-#[cfg(target_os = "windows")]
 fn credential_targets() -> Vec<String> {
     use windows_sys::Win32::Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW};
     let mut out = Vec::new();
@@ -1214,7 +1186,6 @@ fn credential_targets() -> Vec<String> {
     out
 }
 
-#[cfg(target_os = "windows")]
 fn credential_delete(target: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
     let w = wide(target);
@@ -1247,7 +1218,6 @@ struct Procs {
 /// каждый вызов, но таблица общая: путь, владелец и командная строка
 /// читаются один раз на процесс, а не заново каждые 5 с опроса
 /// «Инструментов» (замер: 33-42 мс на новую таблицу, 15-21 мс на общую).
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn process_list() -> std::sync::MutexGuard<'static, sysinfo::System> {
     use std::sync::{Mutex, OnceLock};
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -1266,21 +1236,18 @@ fn process_list() -> std::sync::MutexGuard<'static, sysinfo::System> {
 
 /// Только процессы этого пользователя: чужие сеансы (удалённый рабочий
 /// стол, другой вход в Windows) не трогаем и не считаем.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn mine(sys: &sysinfo::System) -> impl Fn(&sysinfo::Process) -> bool + '_ {
     let me = sysinfo::get_current_pid().ok().and_then(|pid| sys.process(pid)).and_then(|p| p.user_id().cloned());
     move |p| me.as_ref().map_or(true, |me| p.user_id() == Some(me))
 }
 
 /// Claude Code из npm: node/bun, запущенный с cli.js пакета @anthropic-ai/claude-code.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn is_npm_cli(p: &sysinfo::Process) -> bool {
     let name = p.name().to_string_lossy().to_lowercase();
     ["node", "node.exe", "bun", "bun.exe"].contains(&name.as_str())
         && p.cmd().iter().any(|a| a.to_string_lossy().to_lowercase().replace('\\', "/").contains("@anthropic-ai/claude-code"))
 }
 
-#[cfg(target_os = "windows")]
 fn processes(env: &Env) -> Procs {
     let desktop_exe = crate::claude_app::exe().map(|e| e.to_lowercase());
     let mut data: Vec<String> = env.desktop_dirs.iter().map(|d| d.to_string_lossy().to_lowercase()).collect();
@@ -1352,7 +1319,6 @@ fn wait_until(secs: u64, left: impl Fn() -> bool) -> bool {
 }
 
 /// Попросить Claude Desktop закрыться, как перед обновлением системы.
-#[cfg(target_os = "windows")]
 fn ask_desktop_to_quit(pids: &[u32]) {
     let _ = crate::claude_app::end_session(pids);
 }
@@ -1412,7 +1378,6 @@ fn running_env(env: &Env) -> Running {
 }
 
 /// Только запущенные процессы - для частого опроса (скан папок дорогой).
-#[allow(dead_code)]
 pub fn running() -> Running {
     running_env(&env())
 }
@@ -1494,7 +1459,6 @@ mod tests {
             code_extra: vec![],
             code_json_extra: vec![],
             temp_dir: Some(tmp.clone()),
-            keychain: false,
             os_stores: false,
         };
         (env, d, home, tmp)
@@ -1677,7 +1641,6 @@ mod tests {
     /// Настоящий TPM и Диспетчер учётных данных: создаём тестовые записи
     /// с префиксами Claude, находим их и удаляем. Ключи Claude не трогаем.
     #[test]
-    #[cfg(target_os = "windows")]
     #[ignore = "пишет в TPM и Диспетчер учётных данных этого ПК (и сразу удаляет)"]
     fn os_stores_roundtrip() {
         use windows_sys::Win32::Security::Credentials::{
@@ -1740,7 +1703,6 @@ mod tests {
 
     /// Что закрыла бы очистка на этом компьютере (только смотрит, никого не закрывает).
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[ignore = "только чтение: список настоящих процессов Claude на этом ПК"]
     fn processes_real_machine() {
         use sysinfo::Pid;
@@ -1761,10 +1723,10 @@ mod tests {
         eprintln!("{s:#?}");
     }
 
-    /// Раскладка с живого Мака (ноябрь 2026): всё, что выдаёт аккаунт или
+    /// Раскладка данных Desktop (снята с живой машины, ноябрь 2026): всё, что выдаёт аккаунт или
     /// устройство, удаляется; программы, сертификаты и чаты остаются.
     #[test]
-    fn mac_layout_from_live_mac() {
+    fn desktop_layout_wipes_ids_keeps_programs() {
         let root = std::env::temp_dir().join(format!("clod-wipe-mac-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (env, d, home, _tmp) = test_env(&root);
