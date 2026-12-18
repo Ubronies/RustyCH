@@ -1,6 +1,6 @@
 [package]
 name = "rustych"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 description = "Rusty Clod Helper: мост-прокси для Claude — один IP, обход VPN, блокировка Anthropic мимо прокси"
 license = "MIT"
