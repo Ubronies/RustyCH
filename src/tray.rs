@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -111,13 +111,7 @@ pub fn install(on_cmd: impl Fn(TrayCmd) + 'static) {
 }
 
 /// Светлая панель задач → тёмные цифры.
-pub fn light_taskbar() -> bool {
-    let (key, val) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("SystemUsesLightTheme"));
-    let (mut v, mut n) = (0u32, 4u32);
-    // SAFETY: буфер на 4 байта под DWORD
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut n) };
-    r == 0 && v == 1
-}
+pub fn light_taskbar() -> bool { crate::winsys::reg_u32(HKEY_CURRENT_USER, crate::winsys::PERSONALIZE, "SystemUsesLightTheme") == Some(1) }
 
 /// Размер значка трея в пикселях для текущего DPI.
 pub fn icon_size() -> i32 {

@@ -57,6 +57,8 @@ thread_local! {
     static LAST_ICON: Cell<Option<State>> = const { Cell::new(None) };
     static LAST_LEVEL: Cell<i32> = const { Cell::new(-1) };
     static SECS: Cell<u64> = const { Cell::new(0) };
+    /// сколько проверок подряд мост держит мьютекс, а снимок старый
+    static HUNG: Cell<u8> = const { Cell::new(0) };
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
     /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
     static AUTO: Cell<Option<winsys::Auto>> = const { Cell::new(None) };
@@ -142,6 +144,18 @@ fn apply_theme(w: &MainWindow) {
 
 fn start_bridge() {
     if let Err(e) = link::start() { journal::add(Level::Bad, e); }
+}
+
+/// Мост завис (держит мьютекс, а снимок не обновляется): погасить и поднять. Фоном: stop ждёт до 5 с.
+fn restart_bridge() {
+    HUNG.with(|h| h.set(0));
+    if BRIDGE_UPDATING.swap(true, Ordering::SeqCst) { return; }
+    journal::add(Level::Warn, "Мост не отвечает — перезапускаю");
+    std::thread::spawn(|| {
+        link::stop();
+        start_bridge();
+        BRIDGE_UPDATING.store(false, Ordering::SeqCst);
+    });
 }
 
 // ─── состояние ───────────────────────────────────────────────────
@@ -247,8 +261,13 @@ fn tick() {
     let n = SECS.with(|c| { c.set(c.get() + 1); c.get() });
     let sn = link::status();
     SNAP.with(|s| *s.borrow_mut() = sn.clone());
-    // мост упал или его закрыли снаружи — поднимаем, но не чаще раза в 10 с
-    if sn.is_none() && n % 10 == 0 && !BRIDGE_UPDATING.load(Ordering::SeqCst) && !link::running() { start_bridge(); }
+    // мост упал или его закрыли снаружи — поднимаем, но не чаще раза в 10 с;
+    // держит мьютекс, а снимок старый две проверки подряд — завис (запускающийся пишет снимок за секунду)
+    if sn.is_some() { HUNG.with(|h| h.set(0)); }
+    else if n.is_multiple_of(10) && !BRIDGE_UPDATING.load(Ordering::SeqCst) {
+        if !link::running() { start_bridge(); }
+        else if HUNG.with(|h| { h.set(h.get() + 1); h.get() >= 2 }) { restart_bridge(); }
+    }
     if n == UPDATE_FIRST_S || (n > UPDATE_FIRST_S && n % UPDATE_EVERY_S == UPDATE_FIRST_S) {
         if config::load().auto_update { check_update(); }
     }
@@ -852,7 +871,7 @@ fn wire(w: &MainWindow) {
         journal::add(Level::Info, if on { "Автообновление включено" } else { "Автообновление выключено" });
         if let Some(w) = win() { fill(&w); }
     });
-    a.on_start_bridge(|| { start_bridge(); });
+    a.on_start_bridge(|| if link::running() { restart_bridge() } else { start_bridge() });
     a.on_page_shown(|p| {
         CAN_IMPORT.with(|c| *c.borrow_mut() = None);
         if let Some(w) = win() { fill(&w); }

@@ -100,17 +100,13 @@ fn read(p: &std::path::Path) -> Result<(Settings, Option<String>), String> {
 /// Поменять одно поле в свежепрочитанных настройках: файл пишут и окно, и мост, — так никто не затрёт чужую правку.
 /// Файл не прочитался — правку не сохраняем: иначе пустые настройки легли бы поверх прокси.
 /// shortcut: две записи в одну миллисекунду могут разминуться; для правок руками и редкого закрепления IP хватает.
-pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
+pub fn update(f: impl FnOnce(&mut Settings)) {
     match read_noted(&path()) {
         Ok(mut s) => {
             f(&mut s);
             if let Err(e) = save(&s) { crate::journal::add(crate::journal::Level::Bad, format!("Не сохранил настройки: {e}")); }
-            s
         }
-        Err(e) => {
-            crate::journal::add(crate::journal::Level::Bad, format!("Настройки не прочитались ({e}), правка не сохранена"));
-            Settings::fresh()
-        }
+        Err(e) => crate::journal::add(crate::journal::Level::Bad, format!("Настройки не прочитались ({e}), правка не сохранена")),
     }
 }
 

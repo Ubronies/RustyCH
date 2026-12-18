@@ -31,8 +31,10 @@ pub fn status_path() -> PathBuf { crate::config::dir().join("status.json") }
 /// Где живёт мост: `bridge\RustyCH-bridge.exe` рядом с программой (свой файл — окно обновляется, не трогая его).
 pub fn bridge_exe() -> PathBuf {
     let me = std::env::current_exe().unwrap_or_default();
-    me.parent().unwrap_or(std::path::Path::new(".")).join("bridge").join("RustyCH-bridge.exe")
+    me.parent().unwrap_or(std::path::Path::new(".")).join("bridge").join(BRIDGE_NAME)
 }
+
+const BRIDGE_NAME: &str = "RustyCH-bridge.exe";
 
 // ─── сторона моста ───────────────────────────────────────────────
 
@@ -146,22 +148,34 @@ pub fn start() -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = bridge_exe();
     std::fs::create_dir_all(exe.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| e.to_string())?;
-    let same = std::fs::read(&exe).ok().is_some_and(|b| std::fs::read(&me).ok().is_some_and(|m| m == b));
+    // сначала размер: разный — читать два файла по 20 МБ незачем
+    let len = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let same = len(&exe).is_some() && len(&exe) == len(&me)
+        && std::fs::read(&exe).ok().is_some_and(|b| std::fs::read(&me).ok().is_some_and(|m| m == b));
     if !same { std::fs::copy(&me, &exe).map_err(|e| format!("мост не скопировался: {e}"))?; }
     std::process::Command::new(&exe).arg("--bridge").creation_flags(crate::claude_app::NO_WINDOW)
         .spawn().map(drop).map_err(|e| format!("мост не запустился: {e}"))
 }
 
+/// Pid моста из снимка, даже старого (мост завис), — если под этим номером и правда мост, а не чужой процесс.
+fn bridge_pid() -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(serde_json::from_slice::<Snap>(&std::fs::read(status_path()).ok()?).ok()?.pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::new());
+    sys.process(pid).is_some_and(|p| p.name().eq_ignore_ascii_case(BRIDGE_NAME)).then(|| pid.as_u32())
+}
+
 /// Остановить мост: попросить выйти, через 5 с — завершить силой (по pid из снимка).
 pub fn stop() {
-    let pid = status().map(|s| s.pid);
+    let pid = bridge_pid();
     send(Cmd::Quit);
     for _ in 0..50 {
         if !running() { return; }
         std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(pid) = pid {
-        // SAFETY: pid из снимка нашего моста; хэндл закрываем
+        // SAFETY: pid проверен — это наш мост; хэндл закрываем
         unsafe {
             let p = OpenProcess(PROCESS_TERMINATE, 0, pid);
             if !p.is_null() { TerminateProcess(p, 1); CloseHandle(p); }

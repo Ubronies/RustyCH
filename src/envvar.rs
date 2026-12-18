@@ -1,21 +1,12 @@
 //! Claude Code через мост: пользовательские HTTPS_PROXY и HTTP_PROXY (HKCU\Environment).
 //! NO_PROXY не трогаем — он у владельца свой.
-use crate::winsys::wide;
+use crate::winsys::{reg_set, reg_str, wide};
 use windows_sys::Win32::System::Registry::*;
 
 const KEY: &str = "Environment";
 const VARS: [&str; 2] = ["HTTPS_PROXY", "HTTP_PROXY"];
 
-pub fn get(name: &str) -> Option<String> {
-    let (key, val) = (wide(KEY), wide(name));
-    let mut buf = vec![0u16; 1024];
-    let mut n = (buf.len() * 2) as u32;
-    // SAFETY: буфер на 1024 UTF-16 символа, размер в байтах передан
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut n) };
-    if r != 0 { return None; }
-    let len = (n as usize / 2).saturating_sub(1);
-    Some(String::from_utf16_lossy(&buf[..len]))
-}
+pub fn get(name: &str) -> Option<String> { reg_str(HKEY_CURRENT_USER, KEY, name) }
 
 pub fn url(port: u16) -> String { format!("http://127.0.0.1:{port}") }
 
@@ -25,19 +16,9 @@ pub fn ours(port: u16) -> bool {
 }
 
 pub fn set(on: bool, port: u16) -> Result<(), String> {
-    let key = wide(KEY);
+    let val = on.then(|| url(port));
     for name in VARS {
-        let n = wide(name);
-        // SAFETY: строки с NUL живут до конца вызова
-        let r = unsafe {
-            if on {
-                let v = wide(&url(port));
-                RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32)
-            } else {
-                let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), n.as_ptr());
-                if r == 2 { 0 } else { r }
-            }
-        };
+        let r = reg_set(HKEY_CURRENT_USER, KEY, name, val.as_deref());
         if r != 0 { return Err(format!("Не удалось записать {name}: ошибка {r}")); }
     }
     broadcast();

@@ -54,6 +54,40 @@ fn check(r: u32) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
+// ─── реестр ──────────────────────────────────────────────────────
+
+/// Строка из реестра (REG_SZ или REG_EXPAND_SZ без раскрытия). Нет значения — None.
+pub fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let (key, name) = (wide(key), wide(name));
+    let mut buf = vec![0u16; 1024];
+    let mut n = (buf.len() * 2) as u32;
+    // SAFETY: строки с NUL, буфер на 1024 UTF-16 символа, размер в байтах передан
+    let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+}
+
+/// DWORD из реестра. Нет значения — None.
+pub fn reg_u32(root: HKEY, key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (wide(key), wide(name));
+    let (mut v, mut n) = (0u32, 4u32);
+    // SAFETY: строки с NUL, выход — DWORD на 4 байта
+    let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut n) };
+    (r == 0).then_some(v)
+}
+
+/// Записать строку (REG_SZ); None — удалить значение (его и так нет — не ошибка). 0 — получилось, иначе код ошибки.
+pub fn reg_set(root: HKEY, key: &str, name: &str, val: Option<&str>) -> u32 {
+    let (key, name) = (wide(key), wide(name));
+    // SAFETY: строки с NUL живут до конца вызова, размер — в байтах вместе с NUL
+    unsafe {
+        match val {
+            Some(v) => { let v = wide(v); RegSetKeyValueW(root, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) }
+            // 2 — нет значения, 3 — нет ключа
+            None => match RegDeleteKeyValueW(root, key.as_ptr(), name.as_ptr()) { 2 | 3 => 0, r => r },
+        }
+    }
+}
+
 const TASK: &str = r"Rusty Inc\RustyCH";
 /// Аргумент сторожа моста (см. `link::supervise`).
 pub const SUPERVISE: &str = "--supervise";
@@ -133,14 +167,7 @@ fn task_state(xml: &str, exe: &str) -> Task {
     if cmd_ok && tag("Arguments").is_some_and(|a| a.trim() == SUPERVISE) { Task::Ok } else { Task::Stale }
 }
 
-fn run_value() -> Option<String> {
-    let (key, val) = (wide(RUN), wide("RustyCH"));
-    let mut buf = vec![0u16; 1024];
-    let mut n = (buf.len() * 2) as u32;
-    // SAFETY: буфер на 1024 UTF-16 символа, размер в байтах передан
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
-    (r == 0).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
-}
+fn run_value() -> Option<String> { reg_str(HKEY_CURRENT_USER, RUN, "RustyCH") }
 
 fn schtasks(args: &[&str]) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
@@ -173,39 +200,20 @@ fn make_task(name: &str, exe: &str, args: &str) -> io::Result<()> {
 }
 
 fn set_run(on: bool) -> io::Result<()> {
-    let (key, name) = (wide(RUN), wide("RustyCH"));
-    // SAFETY: строки с NUL живут до конца вызова
-    unsafe {
-        if !on {
-            let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
-            return if r == 2 /* ERROR_FILE_NOT_FOUND */ { Ok(()) } else { check(r) };
-        }
-        let exe = std::env::current_exe()?;
-        let val = wide(&format!("\"{}\" --tray", exe.display()));
-        check(RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, val.as_ptr().cast(), (val.len() * 2) as u32))
-    }
+    let val = if on { Some(format!("\"{}\" --tray", std::env::current_exe()?.display())) } else { None };
+    check(reg_set(HKEY_CURRENT_USER, RUN, "RustyCH", val.as_deref()))
 }
 
 /// Windows 10: сборка ниже 22000 (11-я так и осталась «10.0» в номере версии).
 pub fn is_win10() -> bool {
-    let (key, val) = (wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), wide("CurrentBuildNumber"));
-    let mut buf = [0u16; 16];
-    let mut n = (buf.len() * 2) as u32;
-    // SAFETY: буфер на 16 UTF-16 символов, размер в байтах передан
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
-    let build: u32 = String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]).parse().unwrap_or(22000);
-    r == 0 && build < 22000
+    reg_str(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+        .and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b < 22000)
 }
 
 /// Тёмная тема приложений в Windows (Параметры → Персонализация → Цвета).
-pub fn system_dark() -> bool {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"));
-    let (mut light, mut size) = (1u32, 4u32);
-    // SAFETY: строки с NUL, выход — DWORD на 4 байта
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut light as *mut u32).cast(), &mut size) };
-    light == 0
-}
+pub fn system_dark() -> bool { reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "AppsUseLightTheme") == Some(0) }
+
+pub const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
 /// Запустить `exe args` с правами администратора (окно UAC) и дождаться. `None` — отказались в UAC или не запустилось.
 pub fn run_elevated(exe: &std::path::Path, args: &str) -> Option<u32> {

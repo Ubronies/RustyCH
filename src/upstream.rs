@@ -57,8 +57,11 @@ impl Upstream {
 }
 
 fn is_port(p: &str) -> bool { p.parse::<u16>().is_ok_and(|n| n > 0) }
-/// Похоже на адрес, а не на логин: IP, домен с точкой, IPv6 в скобках, localhost.
-fn is_host(h: &str) -> bool { h.contains('.') || h.starts_with('[') || h.eq_ignore_ascii_case("localhost") }
+/// Похоже на адрес, а не на логин: IP, домен с точкой, IPv6 в скобках, localhost. С `@` или `/` — это кусок
+/// другой записи (`логин:пароль@ip`, `http://…`), не адрес.
+fn is_host(h: &str) -> bool {
+    !h.contains(['@', '/']) && (h.contains('.') || h.starts_with('[') || h.eq_ignore_ascii_case("localhost"))
+}
 fn is_ipv4(h: &str) -> bool { h.parse::<std::net::Ipv4Addr>().is_ok() }
 
 /// Разложить строку без схемы на (логин, пароль, адрес, порт). Кроме `логин:пароль@ip:порт` — форматы
@@ -68,6 +71,8 @@ fn split_parts(s: &str) -> Result<(&str, &str, &str, &str), String> {
     if let Some((a, b)) = s.split_once(char::is_whitespace) {
         let (b, a) = (b.trim(), a.trim());
         let ((h, p), cred) = if let Some(x) = hp(a) { (x, b) } else { (hp(b).ok_or("Не понял строку прокси")?, a) };
+        // вторая половина — тоже адрес: это два прокси через пробел, а не логин:пароль; делить будет окно
+        if hp(cred).is_some() { return Err("Не понял строку прокси".into()); }
         let (u, pw) = cred.split_once(':').unwrap_or((cred, ""));
         return Ok((u, pw, h, p));
     }
@@ -102,25 +107,15 @@ fn split_parts(s: &str) -> Result<(&str, &str, &str, &str), String> {
     }
 }
 
-/// Отказ прокси (а не сети): пароль, запрет — другой путь не поможет.
-#[derive(Debug)]
-pub enum HsError { Refused(String), Net(String) }
-
-impl std::fmt::Display for HsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self { HsError::Refused(s) | HsError::Net(s) => f.write_str(s) }
-    }
-}
-
 const HS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Попросить прокси открыть туннель до `host:port`. После Ok поток — прозрачная труба к сайту.
-pub async fn handshake(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), HsError> {
+pub async fn handshake(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), String> {
     match tokio::time::timeout(HS_TIMEOUT, async {
         match u.kind { Kind::Http => http_connect(s, u, host, port).await, Kind::Socks5 => socks5(s, u, host, port).await }
     }).await {
         Ok(r) => r,
-        Err(_) => Err(HsError::Net("прокси не ответил за 10 с".into())),
+        Err(_) => Err("прокси не ответил за 10 с".into()),
     }
 }
 
@@ -128,61 +123,61 @@ fn authority(host: &str, port: u16) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
-async fn http_connect(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), HsError> {
+async fn http_connect(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), String> {
     let a = authority(host, port);
     let mut req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n");
     if !u.user.is_empty() {
         req += &format!("Proxy-Authorization: Basic {}\r\n", B64.encode(format!("{}:{}", u.user, u.pass)));
     }
     req += "\r\n";
-    s.write_all(req.as_bytes()).await.map_err(|e| HsError::Net(e.to_string()))?;
+    s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
     // читаем по байту до конца заголовков: дальше уже данные сайта, их не трогаем
     let mut head = Vec::with_capacity(256);
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        let n = s.read(&mut b).await.map_err(|e| HsError::Net(e.to_string()))?;
-        if n == 0 { return Err(HsError::Net("прокси закрыл соединение".into())); }
+        let n = s.read(&mut b).await.map_err(|e| e.to_string())?;
+        if n == 0 { return Err("прокси закрыл соединение".into()); }
         head.push(b[0]);
-        if head.len() > 16 * 1024 { return Err(HsError::Net("слишком длинный ответ прокси".into())); }
+        if head.len() > 16 * 1024 { return Err("слишком длинный ответ прокси".into()); }
     }
     let line = String::from_utf8_lossy(&head);
     let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     match code {
         200..=299 => Ok(()),
-        407 => Err(HsError::Refused("прокси не принял логин и пароль (407)".into())),
-        0 => Err(HsError::Net("непонятный ответ прокси".into())),
-        c => Err(HsError::Refused(format!("прокси отказал ({c})"))),
+        407 => Err("прокси не принял логин и пароль (407)".into()),
+        0 => Err("непонятный ответ прокси".into()),
+        c => Err(format!("прокси отказал ({c})")),
     }
 }
 
-async fn socks5(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), HsError> {
-    let net = |e: std::io::Error| HsError::Net(e.to_string());
+async fn socks5(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Result<(), String> {
+    let net = |e: std::io::Error| e.to_string();
     let auth = !u.user.is_empty();
     s.write_all(if auth { &[5, 1, 2] } else { &[5, 1, 0] }).await.map_err(net)?;
     let mut r = [0u8; 2];
     s.read_exact(&mut r).await.map_err(net)?;
-    if r[0] != 5 { return Err(HsError::Net("это не SOCKS5".into())); }
+    if r[0] != 5 { return Err("это не SOCKS5".into()); }
     match r[1] {
         0 => {}
         2 if auth => {
             let (us, ps) = (u.user.as_bytes(), u.pass.as_bytes());
-            if us.len() > 255 || ps.len() > 255 { return Err(HsError::Refused("слишком длинный логин или пароль".into())); }
+            if us.len() > 255 || ps.len() > 255 { return Err("слишком длинный логин или пароль".into()); }
             let mut m = vec![1, us.len() as u8];
             m.extend_from_slice(us);
             m.push(ps.len() as u8);
             m.extend_from_slice(ps);
             s.write_all(&m).await.map_err(net)?;
             s.read_exact(&mut r).await.map_err(net)?;
-            if r[1] != 0 { return Err(HsError::Refused("прокси не принял логин и пароль".into())); }
+            if r[1] != 0 { return Err("прокси не принял логин и пароль".into()); }
         }
-        _ => return Err(HsError::Refused("прокси не принимает такой способ входа".into())),
+        _ => return Err("прокси не принимает такой способ входа".into()),
     }
     let mut m = vec![5, 1, 0];
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => { m.push(1); m.extend_from_slice(&ip.octets()); }
         Ok(std::net::IpAddr::V6(ip)) => { m.push(4); m.extend_from_slice(&ip.octets()); }
         Err(_) => {
-            if host.len() > 255 { return Err(HsError::Net("слишком длинное имя сайта".into())); }
+            if host.len() > 255 { return Err("слишком длинное имя сайта".into()); }
             m.push(3);
             m.push(host.len() as u8);
             m.extend_from_slice(host.as_bytes());
@@ -194,8 +189,8 @@ async fn socks5(s: &mut TcpStream, u: &Upstream, host: &str, port: u16) -> Resul
     s.read_exact(&mut h).await.map_err(net)?;
     if h[1] != 0 {
         return Err(match h[1] {
-            2 => HsError::Refused("прокси запретил это соединение".into()),
-            c => HsError::Net(format!("прокси не дошёл до сайта (SOCKS {c})")),
+            2 => "прокси запретил это соединение".into(),
+            c => format!("прокси не дошёл до сайта (SOCKS {c})"),
         });
     }
     // адрес привязки в ответе — пропускаем
@@ -237,5 +232,10 @@ mod tests {
         // логин:пароль — не прокси (раньше читалось как адрес «admin», порт 1234)
         assert!(Upstream::parse("admin:1234:x").is_err());
         assert!(Upstream::parse("1.2.3.4").is_err());
+        // два прокси через пробел — не один (раньше склеивались, и пароль уходил в имя прокси)
+        for two in ["u:p@1.2.3.4:80 u:p@5.6.7.8:80", "http://u:p@1.2.3.4:80 http://u:p@5.6.7.8:80", "1.2.3.4:80 5.6.7.8:80"] {
+            assert!(Upstream::parse(two).is_err(), "{two}");
+            assert!(two.split_whitespace().all(|w| Upstream::parse(w).is_ok()), "{two}");
+        }
     }
 }

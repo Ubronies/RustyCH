@@ -7,7 +7,7 @@
 use crate::config::{self, Settings};
 use crate::journal::{self, Level};
 use crate::path::{self, Way};
-use crate::upstream::{self, HsError, Upstream};
+use crate::upstream::{self, Upstream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -113,9 +113,22 @@ impl Core {
         let now = Instant::now();
         let mut v: Vec<usize> = (0..n).filter(|&i| self.usable(i)).collect();
         let p = lock(&self.proxies);
+        v.retain(|&i| i < p.len()); // список могли укоротить между замками
         v.sort_by_key(|&i| p[i].down_until.is_some_and(|t| t > now));
         v
     }
+
+    fn index_of(&self, up: &Upstream) -> Option<usize> { lock(&self.proxies).iter().position(|p| &p.up == up) }
+
+    /// Очередь на соединение — сами прокси, не номера: пока ждём ответа (до 18 с), список могут поменять.
+    fn queue(&self) -> Vec<Upstream> {
+        let order = self.order();
+        let p = lock(&self.proxies);
+        order.into_iter().filter_map(|i| p.get(i).map(|x| x.up.clone())).collect()
+    }
+
+    /// Прокси ещё в списке и годится: его не удалили и он не сменил IP, пока пробовали другие.
+    fn still_usable(&self, up: &Upstream) -> bool { self.index_of(up).is_some_and(|i| self.usable(i)) }
 
     pub fn note_host(&self, host: &str, via_proxy: bool) {
         let mut h = lock(&self.hosts);
@@ -127,21 +140,20 @@ impl Core {
 
     /// Туннель к `host:port` через прокси (по правилам выше). Ошибка — пускать нельзя.
     pub async fn open(&self, host: &str, port: u16) -> Result<TcpStream, String> {
-        let order = self.order();
         let mut last = String::from("нет подходящего прокси");
-        for i in order {
-            let up = lock(&self.proxies)[i].up.clone();
+        for up in self.queue() {
+            if !self.still_usable(&up) { continue; }
             match tunnel(&up, host, port).await {
                 Ok((s, way)) => {
-                    self.switched_to(i, way);
+                    self.switched_to(&up, way);
                     return Ok(s);
                 }
                 Err(e) => {
-                    if let Some(p) = lock(&self.proxies).get_mut(i) {
+                    if let Some(p) = lock(&self.proxies).iter_mut().find(|p| p.up == up) {
                         p.down_until = Some(Instant::now() + Duration::from_secs(30));
-                        p.error = Some(e.to_string());
+                        p.error = Some(e.clone());
                     }
-                    last = e.to_string();
+                    last = e;
                 }
             }
         }
@@ -153,14 +165,17 @@ impl Core {
         Err(last)
     }
 
-    fn switched_to(&self, i: usize, way: Way) {
-        let prev = lock(&self.current).replace(i);
-        if prev != Some(i) {
-            let label = lock(&self.proxies)[i].up.label();
-            match (prev, i) {
-                (None, _) => {}
-                (_, 0) => journal::add(Level::Good, format!("Вернулся на основной прокси ({label})")),
-                _ => journal::add(Level::Warn, format!("Основной не отвечает — перешёл на резерв {i} ({label})")),
+    fn switched_to(&self, up: &Upstream, way: Way) {
+        // номер — на момент удачи: пока подключались, список мог сдвинуться
+        if let Some(i) = self.index_of(up) {
+            let prev = lock(&self.current).replace(i);
+            if prev != Some(i) {
+                let label = up.label();
+                match (prev, i) {
+                    (None, _) => {}
+                    (_, 0) => journal::add(Level::Good, format!("Вернулся на основной прокси ({label})")),
+                    _ => journal::add(Level::Warn, format!("Основной не отвечает — перешёл на резерв {i} ({label})")),
+                }
             }
         }
         let prev_way = lock(&self.way).replace(way.clone());
@@ -207,8 +222,8 @@ pub fn url_of(u: &Upstream) -> String {
     else { format!("{scheme}://{}:{}@{host}:{}", esc(&u.user), esc(&u.pass), u.port) }
 }
 
-async fn tunnel(up: &Upstream, host: &str, port: u16) -> Result<(TcpStream, Way), HsError> {
-    let (mut s, way) = path::connect(&up.host, up.port).await.map_err(|e| HsError::Net(format!("до прокси не дошёл: {e}")))?;
+async fn tunnel(up: &Upstream, host: &str, port: u16) -> Result<(TcpStream, Way), String> {
+    let (mut s, way) = path::connect(&up.host, up.port).await.map_err(|e| format!("до прокси не дошёл: {e}"))?;
     upstream::handshake(&mut s, up, host, port).await?;
     Ok((s, way))
 }
@@ -218,7 +233,7 @@ async fn tunnel(up: &Upstream, host: &str, port: u16) -> Result<(TcpStream, Way)
 /// GET по http через туннель к `host:80`; тело ответа.
 async fn http_get(up: &Upstream, host: &str, path: &str) -> Result<(String, Way, u32), String> {
     let t0 = Instant::now();
-    let (mut s, way) = tunnel(up, host, 80).await.map_err(|e| e.to_string())?;
+    let (mut s, way) = tunnel(up, host, 80).await?;
     let ms = t0.elapsed().as_millis() as u32;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -295,7 +310,7 @@ async fn check_one(i: usize) {
     let res = exit_ip(&up).await;
     // до Anthropic: прокси открывает туннель на api.anthropic.com:443 (TLS не нужен — проверяем путь)
     let anth = match &res {
-        Ok(_) => tunnel(&up, "api.anthropic.com", 443).await.map(|_| ()).map_err(|e| e.to_string()),
+        Ok(_) => tunnel(&up, "api.anthropic.com", 443).await.map(|_| ()),
         Err(e) => Err(e.clone()),
     };
     let known = lock(&c.proxies).get(i).and_then(|p| p.geo.clone().zip(p.exit_ip.clone()));
@@ -347,7 +362,9 @@ async fn check_one(i: usize) {
     }
     // только при переходе: проверка раз в минуту иначе засыпала бы журнал одной строкой
     if c.fit(i) == Fit::OtherIp && fit_before != Fit::OtherIp {
-        let (ip, locked) = (lock(&c.proxies)[i].exit_ip.clone().unwrap_or_default(), lock(&c.settings).locked_ip.clone().unwrap_or_default());
+        // замки по одному: fit() берёт настройки, потом прокси — держать прокси и ждать настройки нельзя (взаимная блокировка)
+        let ip = lock(&c.proxies).get(i).and_then(|p| p.exit_ip.clone()).unwrap_or_default();
+        let locked = lock(&c.settings).locked_ip.clone().unwrap_or_default();
         journal::add(Level::Warn, format!("Прокси {label} выходит с {ip}, а закреплён {locked} — Claude через него не пускаю"));
     }
 }
@@ -485,6 +502,24 @@ mod tests {
         assert!(c.usable(0));
     }
 
+    /// Список поменяли, пока мост ждал ответа прокси: очередь не съезжает на прокси с другим IP.
+    #[test]
+    fn queue_survives_list_change() {
+        let px = |addr: &str, ip: &str| { let mut p = Proxy::new(Upstream::parse(addr).unwrap()); p.exit_ip = Some(ip.into()); p };
+        let mut s = Settings::fresh();
+        s.locked_ip = Some("203.0.113.7".into());
+        let c = Core::new(s, vec![px("192.0.2.1:80", "203.0.113.7"), px("192.0.2.2:80", "203.0.113.7"), px("192.0.2.3:80", "198.51.100.1")]);
+        let q = c.queue();
+        assert_eq!(q.iter().map(|u| u.host.as_str()).collect::<Vec<_>>(), ["192.0.2.1", "192.0.2.2"]);
+        // пока ждали первый, его удалили: второй годится и сдвинулся на 0, третий (другой IP) так и не в очереди
+        lock(&c.proxies).remove(0);
+        assert!(!c.still_usable(&q[0]) && c.still_usable(&q[1]));
+        assert_eq!(c.index_of(&q[1]), Some(0));
+        // а теперь второй сменил IP — тоже мимо
+        lock(&c.proxies)[0].exit_ip = Some("198.51.100.1".into());
+        assert!(!c.still_usable(&q[1]));
+    }
+
     #[test]
     fn url_roundtrip_and_ip_pick() {
         let u = Upstream::parse("socks5://us%40er:p:ss@1.2.3.4:1080").unwrap();
@@ -495,7 +530,7 @@ mod tests {
 
     #[test]
     fn geo_from_ip2location() {
-        let g = parse_geo(r#"{"ip":"85.209.194.23","country_code":"IL","country_name":"Israel","time_zone":"+02:00","as":"Cloud Lease Ltd","is_proxy":false,"message":"Limit"}"#).unwrap();
+        let g = parse_geo(r#"{"ip":"203.0.113.23","country_code":"IL","country_name":"Israel","time_zone":"+02:00","as":"Cloud Lease Ltd","is_proxy":false,"message":"Limit"}"#).unwrap();
         assert_eq!((g.code.as_str(), g.tz, g.net.as_deref(), g.is_proxy), ("IL", Some(120), Some("Cloud Lease Ltd"), false));
         assert!(!g.name.is_empty());
         assert_eq!(parse_geo(r#"{"ip":"10.0.0.1","country_code":"-","country_name":"-"}"#), None);

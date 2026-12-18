@@ -6,11 +6,11 @@ use crate::winsys::{self, wide};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW};
+use crate::claude_app::NO_WINDOW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegDeleteTreeW, RegSetKeyValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
 
 pub const UNINSTALL_ARG: &str = "--uninstall";
-const NO_WINDOW: u32 = 0x0800_0000;
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyCH";
 const DESC: &str = "RustyCH — Claude на одном IP";
 
@@ -48,11 +48,7 @@ fn shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<(), Str
     Ok(())
 }
 
-fn reg_sz(name: &str, val: &str) {
-    let (k, n, v) = (wide(UNINSTALL_KEY), wide(name), wide(val));
-    // SAFETY: строки с NUL живут до конца вызова, размер — в байтах вместе с NUL
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) };
-}
+fn reg_sz(name: &str, val: &str) { winsys::reg_set(HKEY_CURRENT_USER, UNINSTALL_KEY, name, Some(val)); }
 
 fn reg_dword(name: &str, val: u32) {
     let (k, n) = (wide(UNINSTALL_KEY), wide(name));
@@ -61,14 +57,7 @@ fn reg_dword(name: &str, val: u32) {
 }
 
 /// Версия установленной копии из «Параметров → Приложения».
-fn registered_version() -> Option<String> {
-    let (k, n) = (wide(UNINSTALL_KEY), wide("DisplayVersion"));
-    let mut buf = [0u16; 32];
-    let mut len = (buf.len() * 2) as u32;
-    // SAFETY: строки с NUL, буфер и его размер в байтах
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
-    (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
-}
+fn registered_version() -> Option<String> { winsys::reg_str(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayVersion") }
 
 /// Новая версия установленной программы запущена впервые — Windows держит старый значок в кэше.
 /// Пересоздаём ярлыки и просим перечитать значки. В фоне: PowerShell для ярлыков небыстрый.
@@ -105,6 +94,8 @@ pub fn take_over() -> bool {
         Start::RunInstalled => Command::new(installed_exe()).spawn().is_ok(),
         Start::Install => {
             crate::tray::ask_running_to_quit();
+            // сторож — это установленный RustyCH.exe: пока он жив, файл не перезаписать. Новая копия поднимет его сама
+            winsys::stop_supervisor();
             match install().and_then(|exe| Command::new(exe).spawn().map(drop).map_err(|e| e.to_string())) {
                 Ok(()) => true,
                 Err(e) => { message(&format!("Не удалось установить RustyCH: {e}\n\nРаботаю отсюда."), MB_OK | MB_ICONINFORMATION); false }

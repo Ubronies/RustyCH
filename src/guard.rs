@@ -36,15 +36,7 @@ pub enum Policy {
 }
 
 fn reg_get(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::*;
-    let (key, val) = (crate::winsys::wide(POLICY_KEY), crate::winsys::wide(name));
-    let mut buf = vec![0u16; 1024];
-    let mut n = (buf.len() * 2) as u32;
-    // SAFETY: буфер на 1024 UTF-16 символа, размер в байтах передан
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut n) };
-    if r != 0 { return None; }
-    let s = String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]);
-    (!s.trim().is_empty()).then_some(s)
+    crate::winsys::reg_str(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, POLICY_KEY, name).filter(|s| !s.trim().is_empty())
 }
 
 pub fn policy() -> Policy { classify(reg_get(POLICY_URL), reg_get(POLICY_PAC)) }
@@ -65,17 +57,8 @@ pub fn policy_ours(port: u16) -> bool {
 
 /// В копии с правами администратора: поставить или убрать адрес моста. Чужой прокси не трогаем.
 fn set_policy(url: Option<&str>) -> bool {
-    use windows_sys::Win32::System::Registry::*;
     if matches!(policy(), Policy::Foreign(_)) { return true; }
-    let (key, name) = (crate::winsys::wide(POLICY_KEY), crate::winsys::wide(POLICY_URL));
-    // SAFETY: строки с NUL живут до конца вызова
-    let r = unsafe {
-        match url {
-            Some(u) => { let v = crate::winsys::wide(u); RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) }
-            None => { let r = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()); if r == 2 || r == 3 { 0 } else { r } }
-        }
-    };
-    r == 0
+    crate::winsys::reg_set(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, POLICY_KEY, POLICY_URL, url) == 0
 }
 
 fn netsh(args: &[&str]) -> bool {
