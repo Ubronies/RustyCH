@@ -10,6 +10,16 @@ use windows_sys::core::GUID;
 /// Строка для WinAPI: UTF-16 с нулём на конце.
 pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
+/// Название страны по коду ISO («IL») на языке Windows («Израиль»).
+pub fn country_name(code: &str) -> Option<String> {
+    use windows_sys::Win32::Globalization::{GEO_FRIENDLYNAME, GetGeoInfoEx};
+    let c = wide(code);
+    let mut buf = [0u16; 128];
+    // SAFETY: строка с NUL, буфер с длиной в символах
+    let n = unsafe { GetGeoInfoEx(c.as_ptr(), GEO_FRIENDLYNAME, buf.as_mut_ptr(), buf.len() as i32) };
+    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+
 fn known_folder(id: &GUID) -> PathBuf {
     let mut p = null_mut();
     // SAFETY: p заполняет Shell, освобождаем CoTaskMemFree в любом случае (так велит MSDN)
@@ -34,8 +44,54 @@ fn check(r: u32) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
 }
 
-/// Автозапуск через HKCU\...\Run; путь — к текущему exe, в кавычках.
+const TASK: &str = r"Rusty Inc\RustyCH";
+
+/// Автозапуск: задача Планировщика «при входе» — она срабатывает сразу при входе, раньше очереди
+/// ключа Run (тот ждёт Проводник и задержку, вместе с самим Claude). Задачу на свой вход Windows даёт
+/// создать без прав администратора; не вышло — по-старому через HKCU\...\Run.
 pub fn set_autostart(on: bool) -> io::Result<()> {
+    if !on {
+        let _ = schtasks(&["/Delete", "/TN", TASK, "/F"]);
+        return set_run(false);
+    }
+    let exe = std::env::current_exe()?;
+    match make_task(TASK, &exe.display().to_string()) {
+        Ok(()) => set_run(false),
+        Err(_) => set_run(true),
+    }
+}
+
+fn schtasks(args: &[&str]) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let ok = std::process::Command::new("schtasks.exe").args(args).creation_flags(crate::claude_app::NO_WINDOW).output()?.status.success();
+    if ok { Ok(()) } else { Err(io::Error::other("schtasks отказал")) }
+}
+
+fn make_task(name: &str, exe: &str) -> io::Result<()> {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        _ => return Err(io::Error::other("неизвестен пользователь")),
+    };
+    let x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    // ExecutionTimeLimit PT0S: по умолчанию Планировщик убивает задачу через 72 часа; Priority 5 — обычный, по умолчанию «ниже обычного»
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>RustyCH: мост Claude при входе в Windows</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{e}</Command><Arguments>--tray</Arguments></Exec></Actions>
+</Task>"#, u = x(&user), e = x(exe));
+    // schtasks /XML понимает только UTF-16 с BOM
+    let bytes: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    let path = std::env::temp_dir().join(format!("rustych-task-{}.xml", std::process::id()));
+    std::fs::write(&path, bytes)?;
+    let r = schtasks(&["/Create", "/TN", name, "/XML", &path.to_string_lossy(), "/F"]);
+    let _ = std::fs::remove_file(&path);
+    r
+}
+
+fn set_run(on: bool) -> io::Result<()> {
     let (key, name) = (wide(RUN), wide("RustyCH"));
     // SAFETY: строки с NUL живут до конца вызова
     unsafe {

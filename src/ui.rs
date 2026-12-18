@@ -78,7 +78,8 @@ pub fn run(hidden: bool, after: bool) {
     let settings = config::load();
     if install::is_installed() { install::refresh_icons_if_updated(); }
     // автозапуск указывает на текущий exe: после установки или переноса путь обновится сам
-    if settings.autostart { let _ = winsys::set_autostart(true); }
+    // фоном: schtasks — это пара сотен мс, окно ждать не должно
+    if settings.autostart { std::thread::spawn(|| { let _ = winsys::set_autostart(true); }); }
     if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
     start_bridge();
 
@@ -183,6 +184,24 @@ fn ago(s: u64) -> String {
     match s { s if s < 60 => format!("{s} с назад"), s if s < 3600 => format!("{} мин назад", s / 60), s => format!("{} ч назад", s / 3600) }
 }
 
+/// Флаг страны 22×14 с CDN ip2location: скачать один раз в папку настроек, дальше — с диска.
+/// Пока не скачан — пустая картинка, окно перерисуется, когда файл появится.
+fn flag(code: Option<&str>) -> slint::Image {
+    thread_local! { static ASKED: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default()); }
+    let Some(cc) = code.map(str::to_ascii_lowercase).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_lowercase())) else { return Default::default() };
+    let path = config::dir().join("flags").join(format!("{cc}.png"));
+    if let Ok(img) = slint::Image::load_from_path(&path) { return img; }
+    if ASKED.with(|a| a.borrow_mut().insert(cc.clone())) {
+        std::thread::spawn(move || {
+            let Ok(png) = update::https_get(&format!("https://cdn.ip2location.io/assets/img/flags/{cc}.png"), |_, _| {}) else { return };
+            if !png.starts_with(b"\x89PNG") { return; }
+            let _ = std::fs::create_dir_all(config::dir().join("flags"));
+            if std::fs::write(&path, png).is_ok() { later(|| if let Some(w) = win() { fill(&w) }); }
+        });
+    }
+    Default::default()
+}
+
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 fn strings(v: &[&str]) -> ModelRc<SharedString> { model(v.iter().map(|s| SharedString::from(*s)).collect()) }
 
@@ -234,7 +253,9 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_headline(st.headline.into());
     a.set_detail(st.detail.into());
     let ip = s.locked_ip.clone().or_else(|| live.first().copied().flatten().and_then(|p| p.exit_ip.clone())).unwrap_or_default();
-    let country = live.iter().flatten().find(|p| p.exit_ip.as_deref() == Some(ip.as_str())).and_then(|p| p.country.clone());
+    let here = live.iter().flatten().find(|p| p.exit_ip.as_deref() == Some(ip.as_str()));
+    let country = here.and_then(|p| p.country.clone());
+    a.set_ip_flag(flag(here.and_then(|p| p.country_code.as_deref())));
     let pin = if s.locked_ip.is_some() { "закреплён за Claude" } else { "ещё не закреплён" };
     a.set_ip(ip.clone().into());
     a.set_ip_note(if ip.is_empty() { String::new() } else { match country { Some(cn) => format!("{cn}, {pin}"), None => pin.to_string() } }.into());
@@ -258,7 +279,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
         let pf = |f: fn(&crate::core::ProxySnap) -> Option<String>| p.and_then(f).unwrap_or_default();
         ProxyRow {
             title: title(i).into(), label: u.label().into(),
-            ip: pf(|p| p.exit_ip.clone()).into(), country: pf(|p| p.country.clone()).into(),
+            ip: pf(|p| p.exit_ip.clone()).into(), country: pf(|p| p.country.clone()).into(), flag: flag(p.and_then(|p| p.country_code.as_deref())),
             ms: pf(|p| p.latency_ms.map(|m| format!("{m} мс"))).into(),
             state: state.into(), note: note.into(), way: pf(|p| p.way.clone()).into(),
             active: sn.as_ref().and_then(|x| x.current) == Some(i),
@@ -661,7 +682,12 @@ fn wire(w: &MainWindow) {
         std::thread::spawn(|| {
             let r = clod::clean(config::load().port);
             let msg = match &r {
-                Ok(f) if !f.any() => { journal::add(Level::Good, "Следы Clod Helper убраны"); "Следы Clod Helper убраны.".to_string() }
+                Ok(f) if !f.any() => {
+                    journal::add(Level::Good, "Следы Clod Helper убраны");
+                    // уже запущенные программы держат старые переменные прокси до своего перезапуска
+                    tray::toast("Следы Clod Helper убраны", "Перезагрузите компьютер, чтобы все программы ушли с его прокси");
+                    "Следы Clod Helper убраны. Перезагрузите компьютер: уже запущенные программы помнят его прокси, пока их не перезапустить.".to_string()
+                }
                 Ok(f) => { journal::add(Level::Warn, format!("Следы Clod Helper убраны не все: {}", f.items.join("; "))); "Убрано не всё: что осталось — в списке выше.".to_string() }
                 Err(e) => e.clone(),
             };

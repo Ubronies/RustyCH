@@ -11,6 +11,7 @@ export struct ProxyRow {
     label: string,      // «HTTP · 203.0.113.7:3128»
     ip: string,
     country: string,
+    flag: image,        // empty until downloaded
     ms: string,
     state: string,      // ok | other | down | unknown
     note: string,
@@ -41,6 +42,7 @@ export global App {
     in property <string> detail;
     in property <string> ip;
     in property <string> ip-note;
+    in property <image> ip-flag;
     in property <string> port;
     in property <string> vpn;           // VPN name, empty — none
     in property <int> way;              // 0 direct, 1 around VPN, 2 through VPN
@@ -293,12 +295,16 @@ component Overview inherits VerticalLayout {
                 } }
                 Label { text: App.headline; font-size: Theme.body-strong; color: tone; font-weight: 600; }
             }
-            Text {
-                text: App.ip != "" ? App.ip : "IP ещё нет";
-                color: App.ip != "" ? Theme.text : Theme.tertiary;
-                font-family: Theme.display-font; font-size: 40px; font-weight: 600; letter-spacing: -0.5px;
-                accessible-role: text;
-                accessible-label: "Выходной IP Claude: " + self.text;
+            HorizontalLayout {
+                spacing: 12px; alignment: start;
+                Text {
+                    text: App.ip != "" ? App.ip : "IP ещё нет";
+                    color: App.ip != "" ? Theme.text : Theme.tertiary;
+                    font-family: Theme.display-font; font-size: 40px; font-weight: 600; letter-spacing: -0.5px;
+                    accessible-role: text;
+                    accessible-label: "Выходной IP Claude: " + self.text;
+                }
+                if App.ip != "" && App.ip-flag.width > 0: VerticalLayout { alignment: center; Image { source: App.ip-flag; width: 33px; height: 21px; } }
             }
             Caption { text: App.detail != "" ? App.detail : App.ip-note; color: App.level == 2 ? Theme.red : Theme.secondary; }
         }
@@ -399,7 +405,11 @@ component ProxyItem inherits Rectangle {
         VerticalLayout {
             alignment: center; spacing: 2px; min-width: 150px;
             Text { text: item.ip != "" ? item.ip : "IP не проверен"; color: item.ip != "" ? Theme.text : Theme.tertiary; font-family: Theme.font; font-size: Theme.body-strong; font-weight: 600; horizontal-alignment: right; }
-            Caption { text: item.country + (item.ms != "" ? (item.country != "" ? ", " : "") + item.ms : ""); horizontal-alignment: right; }
+            HorizontalLayout {
+                alignment: end; spacing: 6px;
+                if item.flag.width > 0: VerticalLayout { alignment: center; Image { source: item.flag; width: 18px; height: 12px; } }
+                Caption { text: item.country + (item.ms != "" ? (item.country != "" ? ", " : "") + item.ms : ""); horizontal-alignment: right; }
+            }
         }
         VerticalLayout { alignment: center; IconButton { glyph: "\u{E74A}"; label: "Сделать основным"; enabled: index > 0; clicked => { root.promote(); } } }
         VerticalLayout { alignment: center; IconButton { glyph: "\u{E74D}"; label: "Удалить прокси"; clicked => { root.remove(); } } }
@@ -604,7 +614,7 @@ component Tools inherits VerticalLayout {
                 Link { text: "Открыть «Загрузки»"; clicked => { App.open-downloads(); } } }
         }
     }
-    if App.clod-any || App.clod-installed: Card {
+    if App.clod-any || App.clod-installed || App.clod-msg != "": Card {
         height: c.preferred-height;
         c := VerticalLayout {
             Row {

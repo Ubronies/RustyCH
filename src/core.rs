@@ -19,6 +19,8 @@ pub struct Proxy {
     pub up: Upstream,
     pub exit_ip: Option<String>,
     pub country: Option<String>,
+    /// Код страны ISO («IL»): по нему окно рисует флаг.
+    pub country_code: Option<String>,
     pub latency_ms: Option<u32>,
     /// Последняя проверка: прокси пускает к Anthropic.
     pub ok: Option<bool>,
@@ -31,7 +33,7 @@ pub struct Proxy {
 
 impl Proxy {
     fn new(up: Upstream) -> Self {
-        Proxy { up, exit_ip: None, country: None, latency_ms: None, ok: None, error: None, way: None, checked: None, down_until: None }
+        Proxy { up, exit_ip: None, country: None, country_code: None, latency_ms: None, ok: None, error: None, way: None, checked: None, down_until: None }
     }
 }
 
@@ -248,11 +250,20 @@ async fn exit_ip(up: &Upstream) -> Result<(String, Way, u32), String> {
     Err(last)
 }
 
-async fn country(up: &Upstream, ip: &str) -> Option<String> {
-    let (body, _, _) = http_get(up, "ip-api.com", &format!("/json/{ip}?fields=country&lang=ru")).await.ok()?;
+/// Страна выхода: код ISO и название на языке Windows. ip2location (без ключа, 1000 запросов в день с IP —
+/// у нас один запрос на смену IP прокси) точнее ip-api для адресов датацентров.
+async fn country(up: &Upstream, ip: &str) -> Option<(String, String)> {
+    let (body, _, _) = http_get(up, "api.ip2location.io", &format!("/?ip={ip}")).await.ok()?;
+    parse_country(&body)
+}
+
+fn parse_country(body: &str) -> Option<(String, String)> {
     let start = body.find('{')?;
     let v: serde_json::Value = serde_json::from_str(body[start..].trim_end_matches(|c| c != '}')).ok()?;
-    v["country"].as_str().map(String::from)
+    // для частных адресов ip2location отдаёт «-»
+    let code = v["country_code"].as_str().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))?.to_ascii_uppercase();
+    let name = crate::winsys::country_name(&code).or_else(|| v["country_name"].as_str().map(String::from))?;
+    Some((code, name))
 }
 
 async fn check_one(i: usize) {
@@ -264,7 +275,7 @@ async fn check_one(i: usize) {
         Ok(_) => tunnel(&up, "api.anthropic.com", 443).await.map(|_| ()).map_err(|e| e.to_string()),
         Err(e) => Err(e.clone()),
     };
-    let known_country = lock(&c.proxies).get(i).and_then(|p| p.country.clone().zip(p.exit_ip.clone()));
+    let known_country = lock(&c.proxies).get(i).and_then(|p| p.country_code.clone().zip(p.country.clone()).zip(p.exit_ip.clone()));
     let ctry = match &res {
         Ok((ip, _, _)) => match known_country { Some((ct, kip)) if &kip == ip => Some(ct), _ => country(&up, ip).await },
         Err(_) => None,
@@ -285,7 +296,7 @@ async fn check_one(i: usize) {
                 p.exit_ip = Some(ip.clone());
                 p.latency_ms = Some(*ms);
                 p.way = Some(way.clone());
-                p.country = ctry;
+                (p.country_code, p.country) = ctry.unzip();
                 if i == 0 { lock_now = Some(ip.clone()); }
             }
             Err(_) => { p.latency_ms = None; }
@@ -362,6 +373,8 @@ pub struct ProxySnap {
     pub label: String,
     pub exit_ip: Option<String>,
     pub country: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
     pub latency_ms: Option<u32>,
     pub ok: Option<bool>,
     pub error: Option<String>,
@@ -400,7 +413,7 @@ pub fn snapshot() -> Snap {
     let n = lock(&c.proxies).len();
     let fits: Vec<u8> = (0..n).map(|i| match c.fit(i) { Fit::Yes => 0, Fit::Unknown => 1, Fit::OtherIp => 2 }).collect();
     let proxies = lock(&c.proxies).iter().zip(fits).map(|(p, fit)| ProxySnap {
-        label: p.up.label(), exit_ip: p.exit_ip.clone(), country: p.country.clone(), latency_ms: p.latency_ms,
+        label: p.up.label(), exit_ip: p.exit_ip.clone(), country: p.country.clone(), country_code: p.country_code.clone(), latency_ms: p.latency_ms,
         ok: p.ok, error: p.error.clone(), way: p.way.as_ref().map(Way::text), fit,
     }).collect();
     let (way, vpn) = match lock(&c.way).clone() {
@@ -453,5 +466,14 @@ mod tests {
         assert_eq!(Upstream::parse(&url_of(&u)).unwrap(), u);
         assert_eq!(pick_ip("203.0.113.7\n").as_deref(), Some("203.0.113.7"));
         assert_eq!(pick_ip("<html>"), None);
+    }
+
+    #[test]
+    fn country_from_ip2location() {
+        let (code, name) = parse_country(r#"{"ip":"85.209.194.23","country_code":"IL","country_name":"Israel"}"#).unwrap();
+        assert_eq!(code, "IL");
+        assert!(!name.is_empty());
+        assert_eq!(parse_country(r#"{"ip":"10.0.0.1","country_code":"-","country_name":"-"}"#), None);
+        assert_eq!(parse_country("<html>"), None);
     }
 }
