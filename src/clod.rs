@@ -25,7 +25,7 @@ $groups = 'ClodHelper', 'ClodHelper LeakGuard'
 function Val($k, $n) { (Get-ItemProperty -LiteralPath $k -Name $n).$n }
 function Names($k) { (Get-Item -LiteralPath $k).Property }
 $uninst = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' |
-    Where-Object { $_.PSChildName -like '{53F49750-6209-4FBF-9CA8-7A333C87D1ED}*' } | Select-Object -First 1
+    Where-Object { $_.GetValue('DisplayName') -like 'Clod Helper*' } | Select-Object -First 1
 $lnks = @(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Desktop')) -Filter '* (proxy).lnk')
 $dirs = @("$env:LOCALAPPDATA\ClaudeDesktopProxy", "$env:APPDATA\Clod Helper" | Where-Object { Test-Path -LiteralPath $_ })
 $dirsGo = $dirsOk -and -not $uninst
