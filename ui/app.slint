@@ -132,6 +132,8 @@ export global App {
     callback settings-import(string);
     callback set-theme(int);
     callback open-data();
+    callback open-repo();
+    in-out property <bool> about-open;
     callback page-shown(int);
 }
 
@@ -795,7 +797,7 @@ component Settings inherits VerticalLayout {
                 glyph: "\u{E946}";
                 title: "RustyCH " + App.version;
                 sub: "Rusty Clod Helper. Обход VPN и очистка Claude — по мотивам Clod Helper (MIT).";
-                VerticalLayout { alignment: center; Link { text: "Папка данных"; clicked => { App.open-data(); } } }
+                VerticalLayout { alignment: center; Button { text: "О программе"; clicked => { App.about-open = true; } } }
             }
         }
     }
@@ -819,6 +821,89 @@ component Settings inherits VerticalLayout {
 }
 
 // ─── window ──────────────────────────────────────────────────────
+
+// «О программе»: карточка поверх окна. Пасхалка — семь щелчков по значку.
+component About inherits Rectangle {
+    property <int> clicks;
+    property <bool> egg;
+    background: #00000080;
+    TouchArea { clicked => { App.about-open = false; } } // щелчок мимо карточки закрывает
+    fs := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { App.about-open = false; return accept; } reject }
+    }
+    Rectangle {
+        width: 460px; height: l.preferred-height;
+        border-radius: 12px; background: Theme.card; border-width: 1px; border-color: Theme.card-stroke;
+        drop-shadow-blur: 28px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000060;
+        TouchArea { } // щелчки по карточке не закрывают её
+        l := VerticalLayout {
+            padding: 24px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 18px;
+                Rectangle {
+                    width: 80px; height: 80px;
+                    Image {
+                        source: @image-url("assets/logo.png"); width: 80px; height: 80px;
+                        // каждый щелчок — покачивание, на седьмой — оборот
+                        transform-rotation: root.egg ? 360deg : Math.mod(root.clicks, 2) == 1 ? 12deg : root.clicks > 0 ? -12deg : 0deg;
+                        animate transform-rotation { duration: root.egg ? 600ms : 120ms; easing: ease-out; }
+                    }
+                    TouchArea {
+                        clicked => { root.clicks += 1; if root.clicks >= 7 { root.egg = true; root.clicks = 0; } }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center; spacing: 2px;
+                    Text { text: "RustyCH"; color: Theme.text; font-family: Theme.display-font; font-size: 26px; font-weight: 700; }
+                    Caption { text: "Rusty Clod Helper · версия " + App.version; }
+                    Caption { text: "Claude на одном IP — и с VPN, и без"; color: Theme.accent; }
+                }
+            }
+            if root.egg: Rectangle {
+                height: 64px; border-radius: 12px;
+                // лёд: цвет дракона на логотипе
+                background: @linear-gradient(90deg, #0b7cbf 0%, #6cd0f5 100%);
+                drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: #0b7cbf50;
+                opacity: 0;
+                init => { self.opacity = 1; }
+                animate opacity { duration: 250ms; }
+                TouchArea { clicked => { root.egg = false; } }
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 14px; spacing: 12px;
+                    VerticalLayout { alignment: center; Image { source: @image-url("assets/logo.png"); width: 36px; height: 36px; } }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Амя!"; font-size: 16px; font-weight: 700; color: white; }
+                        Text { text: "Ты булка!"; font-size: 13px; color: white; }
+                    }
+                }
+            }
+            Label {
+                text: "Мост-прокси для Claude Code и Claude Desktop: Claude выходит в сеть только через ваш прокси и только с закреплённого IP, VPN обходит, а брандмауэр не пускает к Anthropic никого мимо моста. Плюс очистка следов Claude и архив чатов.";
+                wrap: word-wrap;
+            }
+            Caption { text: "Rust · Slint · по мотивам Clod Helper (MIT) · лицензия MIT"; }
+            HorizontalLayout {
+                spacing: 16px; alignment: start;
+                Link { text: "GitHub"; clicked => { App.open-repo(); } }
+                Link { text: "Папка данных"; clicked => { App.open-data(); } }
+            }
+            Rectangle { height: 1px; background: Theme.separator; }
+            HorizontalLayout {
+                HorizontalLayout {
+                    spacing: 4px; horizontal-stretch: 1; alignment: start;
+                    Text { text: "Design by Rusty"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: Theme.accent; vertical-alignment: center; }
+                    Text { text: "·"; font-family: Theme.font; font-size: 12px; color: Theme.tertiary; vertical-alignment: center; }
+                    // часть Claude — в его оранжевом, с крабиком
+                    Text { text: "Made with Claude"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: #D97757; vertical-alignment: center; }
+                    VerticalLayout { alignment: center; Image { source: @image-url("assets/crab.png"); width: 16px; height: 12px; } }
+                }
+                Button { text: "Закрыть"; primary: true; clicked => { App.about-open = false; } }
+            }
+        }
+    }
+}
 
 export component MainWindow inherits Window {
     title: "RustyCH";
@@ -865,4 +950,5 @@ export component MainWindow inherits Window {
             }
         }
     }
+    if App.about-open: About { width: 100%; height: 100%; }
 }

@@ -7,7 +7,7 @@ from PIL import Image
 here = Path(__file__).parent
 src = Image.open(here / "logo-source.png").convert("RGBA")
 src.save(here / "icon.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
-src.resize((128, 128), Image.LANCZOS).save(here / "logo.png")
+src.resize((256, 256), Image.LANCZOS).save(here / "logo.png")  # 256: чётко и в «О программе», и на HiDPI
 
 # tray.bin: [size u32][size*size пикселей BGRA, альфа умножена] для каждого размера трея (100%…400% DPI)
 out = bytearray()

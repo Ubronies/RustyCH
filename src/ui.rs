@@ -809,6 +809,7 @@ fn wire(w: &MainWindow) {
     });
     a.on_open_downloads(|| explorer(dirs::download_dir().unwrap_or_default()));
     a.on_open_data(|| explorer(config::dir()));
+    a.on_open_repo(|| { let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn(); });
     a.on_set_port(|text| {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {

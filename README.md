@@ -101,6 +101,9 @@ ip:порт                          ← без логина
 <td><img src="docs/screens/journal.png" alt="Журнал"><br><b>Журнал.</b> События моста и куда он ходил — через прокси или напрямую.</td>
 <td><img src="docs/screens/overview-light.png" alt="Светлая тема"><br><b>Светлая тема.</b> Или «как в Windows».</td>
 </tr>
+<tr>
+<td colspan="2" align="center"><img src="docs/screens/about.png" width="60%" alt="О программе"><br><b>О программе.</b> А если семь раз щёлкнуть по дракону…</td>
+</tr>
 </table>
 
 Цвет кружков везде одинаковый: 🟢 работает · 🟠 требует внимания · 🔴 не работает · ⚪ ещё не проверено.
