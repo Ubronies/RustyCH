@@ -18,9 +18,8 @@ use tokio::net::TcpStream;
 pub struct Proxy {
     pub up: Upstream,
     pub exit_ip: Option<String>,
-    pub country: Option<String>,
-    /// Код страны ISO («IL»): по нему окно рисует флаг.
-    pub country_code: Option<String>,
+    /// Где выходной IP: страна, часовой пояс, сеть — один запрос к ip2location на смену IP.
+    pub geo: Option<Geo>,
     pub latency_ms: Option<u32>,
     /// Последняя проверка: прокси пускает к Anthropic.
     pub ok: Option<bool>,
@@ -33,7 +32,7 @@ pub struct Proxy {
 
 impl Proxy {
     fn new(up: Upstream) -> Self {
-        Proxy { up, exit_ip: None, country: None, country_code: None, latency_ms: None, ok: None, error: None, way: None, checked: None, down_until: None }
+        Proxy { up, exit_ip: None, geo: None, latency_ms: None, ok: None, error: None, way: None, checked: None, down_until: None }
     }
 }
 
@@ -250,20 +249,44 @@ async fn exit_ip(up: &Upstream) -> Result<(String, Way, u32), String> {
     Err(last)
 }
 
-/// Страна выхода: код ISO и название на языке Windows. ip2location (без ключа, 1000 запросов в день с IP —
-/// у нас один запрос на смену IP прокси) точнее ip-api для адресов датацентров.
-async fn country(up: &Upstream, ip: &str) -> Option<(String, String)> {
-    let (body, _, _) = http_get(up, "api.ip2location.io", &format!("/?ip={ip}")).await.ok()?;
-    parse_country(&body)
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Geo {
+    /// ISO («IL»): по нему окно рисует флаг
+    pub code: String,
+    /// на языке Windows («Израиль»)
+    pub name: String,
+    /// смещение от UTC в минутах сейчас («+02:00» → 120)
+    pub tz: Option<i32>,
+    /// сеть-владелец адреса («Cloud Lease Ltd»): по ней видно датацентр
+    pub net: Option<String>,
+    /// ip2location считает адрес прокси
+    pub is_proxy: bool,
 }
 
-fn parse_country(body: &str) -> Option<(String, String)> {
+/// ip2location (без ключа, 1000 запросов в день с IP — у нас один запрос на смену IP прокси)
+/// точнее ip-api для адресов датацентров. Тип адреса (usage_type) без ключа не отдаёт.
+async fn geo(up: &Upstream, ip: &str) -> Option<Geo> {
+    let (body, _, _) = http_get(up, "api.ip2location.io", &format!("/?ip={ip}")).await.ok()?;
+    parse_geo(&body)
+}
+
+fn parse_geo(body: &str) -> Option<Geo> {
     let start = body.find('{')?;
     let v: serde_json::Value = serde_json::from_str(body[start..].trim_end_matches(|c| c != '}')).ok()?;
     // для частных адресов ip2location отдаёт «-»
     let code = v["country_code"].as_str().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))?.to_ascii_uppercase();
     let name = crate::winsys::country_name(&code).or_else(|| v["country_name"].as_str().map(String::from))?;
-    Some((code, name))
+    let tz = v["time_zone"].as_str().and_then(parse_tz);
+    let net = v["as"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "-").map(String::from);
+    Some(Geo { code, name, tz, net, is_proxy: v["is_proxy"].as_bool() == Some(true) })
+}
+
+/// «+05:30» → 330, «-03:00» → -180
+fn parse_tz(s: &str) -> Option<i32> {
+    let (sign, rest) = match s.as_bytes().first()? { b'+' => (1, &s[1..]), b'-' => (-1, &s[1..]), _ => return None };
+    let (h, m) = rest.split_once(':')?;
+    let (h, m): (i32, i32) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 14 && m < 60).then_some(sign * (h * 60 + m))
 }
 
 async fn check_one(i: usize) {
@@ -275,9 +298,9 @@ async fn check_one(i: usize) {
         Ok(_) => tunnel(&up, "api.anthropic.com", 443).await.map(|_| ()).map_err(|e| e.to_string()),
         Err(e) => Err(e.clone()),
     };
-    let known_country = lock(&c.proxies).get(i).and_then(|p| p.country_code.clone().zip(p.country.clone()).zip(p.exit_ip.clone()));
+    let known = lock(&c.proxies).get(i).and_then(|p| p.geo.clone().zip(p.exit_ip.clone()));
     let ctry = match &res {
-        Ok((ip, _, _)) => match known_country { Some((ct, kip)) if &kip == ip => Some(ct), _ => country(&up, ip).await },
+        Ok((ip, _, _)) => match known { Some((g, kip)) if &kip == ip => Some(g), _ => geo(&up, ip).await },
         Err(_) => None,
     };
     let label = up.label();
@@ -296,7 +319,7 @@ async fn check_one(i: usize) {
                 p.exit_ip = Some(ip.clone());
                 p.latency_ms = Some(*ms);
                 p.way = Some(way.clone());
-                (p.country_code, p.country) = ctry.unzip();
+                p.geo = ctry;
                 if i == 0 { lock_now = Some(ip.clone()); }
             }
             Err(_) => { p.latency_ms = None; }
@@ -375,6 +398,8 @@ pub struct ProxySnap {
     pub country: Option<String>,
     #[serde(default)]
     pub country_code: Option<String>,
+    #[serde(default)]
+    pub geo: Option<Geo>,
     pub latency_ms: Option<u32>,
     pub ok: Option<bool>,
     pub error: Option<String>,
@@ -413,7 +438,7 @@ pub fn snapshot() -> Snap {
     let n = lock(&c.proxies).len();
     let fits: Vec<u8> = (0..n).map(|i| match c.fit(i) { Fit::Yes => 0, Fit::Unknown => 1, Fit::OtherIp => 2 }).collect();
     let proxies = lock(&c.proxies).iter().zip(fits).map(|(p, fit)| ProxySnap {
-        label: p.up.label(), exit_ip: p.exit_ip.clone(), country: p.country.clone(), country_code: p.country_code.clone(), latency_ms: p.latency_ms,
+        label: p.up.label(), exit_ip: p.exit_ip.clone(), country: p.geo.as_ref().map(|g| g.name.clone()), country_code: p.geo.as_ref().map(|g| g.code.clone()), geo: p.geo.clone(), latency_ms: p.latency_ms,
         ok: p.ok, error: p.error.clone(), way: p.way.as_ref().map(Way::text), fit,
     }).collect();
     let (way, vpn) = match lock(&c.way).clone() {
@@ -469,11 +494,12 @@ mod tests {
     }
 
     #[test]
-    fn country_from_ip2location() {
-        let (code, name) = parse_country(r#"{"ip":"85.209.194.23","country_code":"IL","country_name":"Israel"}"#).unwrap();
-        assert_eq!(code, "IL");
-        assert!(!name.is_empty());
-        assert_eq!(parse_country(r#"{"ip":"10.0.0.1","country_code":"-","country_name":"-"}"#), None);
-        assert_eq!(parse_country("<html>"), None);
+    fn geo_from_ip2location() {
+        let g = parse_geo(r#"{"ip":"85.209.194.23","country_code":"IL","country_name":"Israel","time_zone":"+02:00","as":"Cloud Lease Ltd","is_proxy":false,"message":"Limit"}"#).unwrap();
+        assert_eq!((g.code.as_str(), g.tz, g.net.as_deref(), g.is_proxy), ("IL", Some(120), Some("Cloud Lease Ltd"), false));
+        assert!(!g.name.is_empty());
+        assert_eq!(parse_geo(r#"{"ip":"10.0.0.1","country_code":"-","country_name":"-"}"#), None);
+        assert_eq!(parse_geo("<html>"), None);
+        assert_eq!((parse_tz("-03:30"), parse_tz("+00:00"), parse_tz("03:00"), parse_tz("+99:00")), (Some(-210), Some(0), None, None));
     }
 }

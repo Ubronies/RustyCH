@@ -20,6 +20,16 @@ pub fn country_name(code: &str) -> Option<String> {
     (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
 }
 
+/// Смещение часового пояса Windows от UTC сейчас, в минутах (Москва — 180).
+pub fn local_utc_offset() -> Option<i32> {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: структура заполняется системой
+    let r = unsafe { GetTimeZoneInformation(&mut tz) };
+    // Bias: UTC = местное + Bias; 2 — сейчас летнее время
+    match r { 0 | 1 => Some(-(tz.Bias + tz.StandardBias)), 2 => Some(-(tz.Bias + tz.DaylightBias)), _ => None }
+}
+
 fn known_folder(id: &GUID) -> PathBuf {
     let mut p = null_mut();
     // SAFETY: p заполняет Shell, освобождаем CoTaskMemFree в любом случае (так велит MSDN)

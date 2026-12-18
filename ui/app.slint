@@ -20,6 +20,7 @@ export struct ProxyRow {
 }
 
 export struct EventRow { time: string, text: string, level: int }
+export struct LeakRow { ok: bool, text: string }
 export struct HostRow { host: string, via: bool, count: int, ago: string }
 
 export global App {
@@ -43,6 +44,7 @@ export global App {
     in property <string> ip;
     in property <string> ip-note;
     in property <image> ip-flag;
+    in property <string> ip-warn;       // time zone / proxy-database warnings, empty — none
     in property <string> port;
     in property <string> vpn;           // VPN name, empty — none
     in property <int> way;              // 0 direct, 1 around VPN, 2 through VPN
@@ -61,6 +63,8 @@ export global App {
     in property <string> guard-state;
     in property <bool> guard-busy;
     in-out property <string> guard-msg;
+    in property <[LeakRow]> leaks;
+    in property <bool> leak-busy;
     in property <string> desktop-note;
     in property <bool> desktop-foreign;
     in property <bool> env-on;
@@ -98,6 +102,9 @@ export global App {
     in property <string> version;
     in-out property <string> port-msg;
     in property <bool> autostart;
+    in property <bool> transfer-busy;
+    in-out property <string> transfer-msg;
+    in property <bool> transfer-bad;
     in-out property <int> theme;        // 0 system, 1 light, 2 dark
 
     callback check-now();
@@ -108,6 +115,7 @@ export global App {
     callback set-allow-other(bool);
     callback relock();
     callback guard(bool);
+    callback leak-check();
     callback env(bool);
     callback set-mode(int);
     callback scan-tools();
@@ -118,6 +126,8 @@ export global App {
     callback open-downloads();
     callback set-port(string);
     callback set-autostart(bool);
+    callback settings-export(string);
+    callback settings-import(string);
     callback set-theme(int);
     callback open-data();
     callback page-shown(int);
@@ -307,6 +317,7 @@ component Overview inherits VerticalLayout {
                 if App.ip != "" && App.ip-flag.width > 0: VerticalLayout { alignment: center; Image { source: App.ip-flag; width: 33px; height: 21px; } }
             }
             Caption { text: App.detail != "" ? App.detail : App.ip-note; color: App.level == 2 ? Theme.red : Theme.secondary; }
+            if App.ip-warn != "": Caption { text: App.ip-warn; color: Theme.orange; wrap: word-wrap; }
         }
     }
 
@@ -486,6 +497,22 @@ component Protection inherits VerticalLayout {
         action: "Обновить";
         action-enabled: !App.guard-busy;
         acted => { App.guard(true); }
+    }
+    Card {
+        height: lk.preferred-height;
+        lk := VerticalLayout {
+            Row {
+                glyph: "\u{E9D9}";
+                title: "Проверка утечек";
+                sub: App.leak-busy ? "Проверяю мост, переменные, политику Desktop и брандмауэр…" : "Может ли Claude выйти в сеть мимо закреплённого IP.";
+                VerticalLayout { alignment: center; Button { text: App.leak-busy ? "Проверяю…" : "Проверить"; enabled: !App.leak-busy; clicked => { App.leak-check(); } } }
+            }
+            if App.leaks.length > 0: VerticalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 6px;
+                for l in App.leaks: HorizontalLayout { spacing: 8px;
+                    VerticalLayout { alignment: start; padding-top: 5px; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: l.ok ? Theme.accent : Theme.orange; } }
+                    Caption { text: l.text; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; accessible-label: (l.ok ? "Хорошо: " : "Внимание: ") + l.text; }
+                } }
+        }
     }
     Card {
         height: g.preferred-height;
@@ -686,6 +713,7 @@ component Journal inherits VerticalLayout {
 }
 
 component Settings inherits VerticalLayout {
+    property <string> pw;
     spacing: 18px;
     alignment: start;
     Section { title: "Настройки"; }
@@ -738,6 +766,23 @@ component Settings inherits VerticalLayout {
                 sub: "Rusty Clod Helper. Обход VPN и очистка Claude — по мотивам Clod Helper (MIT).";
                 VerticalLayout { alignment: center; Link { text: "Папка данных"; clicked => { App.open-data(); } } }
             }
+        }
+    }
+    Card {
+        height: tr.preferred-height;
+        tr := VerticalLayout {
+            Row {
+                glyph: "\u{E8DE}";
+                title: "Перенос на другой ПК";
+                sub: "Прокси, закреплённый IP и режим — одним файлом под паролем. Без пароля файл не открыть, пароль не восстановить.";
+            }
+            HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 8px;
+                Field { horizontal-stretch: 1; secret: true; placeholder: "Пароль файла, от 8 символов"; text <=> root.pw; }
+                Button { text: "Сохранить в файл"; enabled: !App.transfer-busy; clicked => { App.settings-export(root.pw); } }
+                Button { text: "Загрузить"; enabled: !App.transfer-busy; clicked => { App.settings-import(root.pw); } }
+            }
+            if App.transfer-msg != "": HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px;
+                Caption { text: App.transfer-msg; color: App.transfer-bad ? Theme.red : Theme.text; wrap: word-wrap; } }
         }
     }
 }

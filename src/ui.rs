@@ -202,6 +202,20 @@ fn flag(code: Option<&str>) -> slint::Image {
     Default::default()
 }
 
+/// Что в выходном IP может насторожить сайты: часовой пояс не тот, адрес в базах прокси.
+fn ip_warnings(g: &crate::core::Geo, local: Option<i32>) -> String {
+    let utc = |m: i32| match (m.abs() / 60, m.abs() % 60) {
+        (h, 0) => format!("UTC{}{h}", if m < 0 { '−' } else { '+' }),
+        (h, mm) => format!("UTC{}{h}:{mm:02}", if m < 0 { '−' } else { '+' }),
+    };
+    let mut out = Vec::new();
+    if let (Some(ip), Some(me)) = (g.tz, local) && ip != me {
+        out.push(format!("Часовой пояс Windows {}, а у IP {}: сайты сверяют их и могут счесть вход подозрительным. Поменять: Параметры → Время и язык.", utc(me), utc(ip)));
+    }
+    if g.is_proxy { out.push("ip2location числит этот IP прокси: часть сайтов такие адреса режет.".into()); }
+    out.join("\n")
+}
+
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 fn strings(v: &[&str]) -> ModelRc<SharedString> { model(v.iter().map(|s| SharedString::from(*s)).collect()) }
 
@@ -254,11 +268,15 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_detail(st.detail.into());
     let ip = s.locked_ip.clone().or_else(|| live.first().copied().flatten().and_then(|p| p.exit_ip.clone())).unwrap_or_default();
     let here = live.iter().flatten().find(|p| p.exit_ip.as_deref() == Some(ip.as_str()));
-    let country = here.and_then(|p| p.country.clone());
-    a.set_ip_flag(flag(here.and_then(|p| p.country_code.as_deref())));
+    let geo = here.and_then(|p| p.geo.as_ref());
+    // мост версии до 0.3.9 присылает только страну
+    let country = geo.map(|g| g.name.clone()).or_else(|| here.and_then(|p| p.country.clone()));
+    a.set_ip_flag(flag(geo.map(|g| g.code.as_str()).or_else(|| here.and_then(|p| p.country_code.as_deref()))));
     let pin = if s.locked_ip.is_some() { "закреплён за Claude" } else { "ещё не закреплён" };
     a.set_ip(ip.clone().into());
-    a.set_ip_note(if ip.is_empty() { String::new() } else { match country { Some(cn) => format!("{cn}, {pin}"), None => pin.to_string() } }.into());
+    let place = [country, geo.and_then(|g| g.net.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    a.set_ip_note(if ip.is_empty() { String::new() } else if place.is_empty() { pin.to_string() } else { format!("{place}, {pin}") }.into());
+    a.set_ip_warn(geo.map(|g| ip_warnings(g, winsys::local_utc_offset())).unwrap_or_default().into());
     a.set_port(s.port.to_string().into());
     a.set_vpn(sn.as_ref().map(|x| x.vpn.clone()).unwrap_or_default().into());
     a.set_way(sn.as_ref().map_or(0, |x| x.way as i32));
@@ -698,6 +716,60 @@ fn wire(w: &MainWindow) {
             });
         });
     });
+    // окно выбора файла — в своём потоке, чтобы не держать цикл событий Slint
+    fn transfer(export: bool, pw: SharedString) {
+        let say = |msg: String, bad: bool| later(move || if let Some(w) = win() {
+            let a = w.global::<App>();
+            a.set_transfer_busy(false); a.set_transfer_bad(bad); a.set_transfer_msg(msg.into());
+        });
+        if pw.chars().count() < 8 { return say("Пароль — от 8 символов".into(), true); }
+        if let Some(w) = win() { w.global::<App>().set_transfer_busy(true); }
+        std::thread::spawn(move || {
+            let Some(path) = crate::transfer::pick(export) else { return say(String::new(), false) };
+            let r = if export {
+                let s = config::load();
+                if s.proxy_urls().is_empty() { return say("Нечего переносить: прокси нет".into(), true); }
+                crate::transfer::seal(&crate::transfer::Pack::of(&s), &pw)
+                    .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()))
+                    .map(|()| format!("Сохранено в {}. Пароль передавайте отдельно от файла.", path.display()))
+            } else {
+                std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                    .and_then(|t| crate::transfer::open(&t, &pw))
+                    .and_then(|p| {
+                        let n = p.proxies.len();
+                        let mut done = false;
+                        config::update(|s| { p.apply(s); done = true; });
+                        if !done { return Err(NOT_READ.to_string()); }
+                        link::send(Cmd::Reload);
+                        journal::add(Level::Good, format!("Настройки загружены из файла: прокси — {n}"));
+                        Ok(format!("Загружено: прокси — {n}, они теперь первые в списке. Мост уже проверяет их."))
+                    })
+            };
+            match r { Ok(m) => say(m, false), Err(e) => say(e, true) }
+            later(|| if let Some(w) = win() { fill(&w) });
+        });
+    }
+    a.on_settings_export(|pw| transfer(true, pw));
+    a.on_settings_import(|pw| transfer(false, pw));
+    a.on_leak_check(|| {
+        let Some(w) = win() else { return };
+        w.global::<App>().set_leak_busy(true);
+        let s = config::load();
+        let sn = snap();
+        // текущий прокси, а если Claude ещё не ходил — первый с закреплённым IP
+        let cur = sn.as_ref().and_then(|x| x.current.and_then(|i| x.proxies.get(i)).or_else(|| x.proxies.iter().find(|p| p.fit == 0)))
+            .and_then(|p| p.exit_ip.clone());
+        std::thread::spawn(move || {
+            let rows = crate::leak::check(s.port, s.locked_ip.as_deref(), cur.as_deref());
+            let bad = rows.iter().filter(|r| !r.0).count();
+            journal::add(if bad == 0 { Level::Good } else { Level::Warn }, if bad == 0 { "Проверка утечек: всё закрыто".to_string() } else { format!("Проверка утечек: замечаний — {bad}") });
+            later(move || if let Some(w) = win() {
+                let a = w.global::<App>();
+                a.set_leaks(model(rows.into_iter().map(|(ok, text)| LeakRow { ok, text: text.into() }).collect()));
+                a.set_leak_busy(false);
+            });
+        });
+    });
     a.on_clod_uninstall(|| {
         if let Err(e) = clod::uninstall_program() { tools(|t| t.clod_msg = e); }
     });
@@ -781,5 +853,17 @@ mod tests {
         assert_eq!(status(Some(&s), 1, true, true).level, 2);
         s.allow_other_ip = true;
         assert_eq!(status(Some(&s), 1, true, true).level, 0);
+    }
+
+    #[test]
+    fn ip_warnings_on_tz_and_proxy() {
+        let mut g = crate::core::Geo { code: "IL".into(), name: "Израиль".into(), tz: Some(120), net: None, is_proxy: false };
+        assert_eq!(ip_warnings(&g, Some(120)), "");
+        assert_eq!(ip_warnings(&g, None), "");
+        assert!(ip_warnings(&g, Some(180)).contains("Windows UTC+3, а у IP UTC+2"));
+        g.tz = Some(-210);
+        assert!(ip_warnings(&g, Some(0)).contains("UTC−3:30"));
+        g.is_proxy = true;
+        assert_eq!(ip_warnings(&g, Some(-210)).lines().count(), 1);
     }
 }
