@@ -59,7 +59,7 @@ thread_local! {
     static SECS: Cell<u64> = const { Cell::new(0) };
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
     /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
-    static AUTO: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
+    static AUTO: Cell<Option<winsys::Auto>> = const { Cell::new(None) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
@@ -115,6 +115,8 @@ fn on_cmd(cmd: TrayCmd) {
         TrayCmd::Check => { link::send(Cmd::Check); }
         TrayCmd::Quit => tray::exit_now(),
         TrayCmd::QuitAll => {
+            // иначе сторож через 10 с поднимет мост обратно
+            winsys::stop_supervisor();
             link::stop();
             journal::add(Level::Info, "Мост остановлен из трея");
             tray::exit_now()
@@ -208,13 +210,18 @@ fn flag(code: Option<&str>) -> slint::Image {
 }
 
 /// Шаг «Запуск с Windows»: готово ли на деле и что сказать.
-fn autostart_note(on: bool, real: Option<(bool, bool)>) -> (bool, &'static str) {
-    match (on, real) {
-        (false, _) => (false, "Выключен: после перезагрузки мост не поднимется, и Claude останется без сети, пока не откроете RustyCH"),
-        (true, None) => (false, "Проверяю…"),
-        (true, Some((true, true))) => (true, "Мост стартует сразу при входе в Windows, раньше Claude; значок в трее — следом"),
-        (true, Some((false, true))) => (false, "Задача Планировщика для моста не создалась: мост поднимет значок, но позже — Claude может успеть раньше"),
-        (true, Some((_, false))) => (false, "Запись автозапуска пропала или указывает на другую копию — включите заново"),
+fn autostart_note(on: bool, real: Option<winsys::Auto>) -> (bool, &'static str) {
+    use winsys::Task;
+    let Some(r) = real.filter(|_| on) else {
+        return if on { (false, "Проверяю…") } else { (false, "Выключен: после перезагрузки мост не поднимется, и Claude останется без сети, пока не откроете RustyCH") };
+    };
+    match (r.task, r.run) {
+        (_, false) => (false, "Запись автозапуска пропала или указывает на другую копию — включите заново"),
+        (Task::Missing, _) => (false, "Задача Планировщика для моста не создалась: мост поднимет значок, но позже — Claude может успеть раньше"),
+        (Task::Disabled, _) => (false, "Задачу моста «Rusty Inc\\RustyCH» отключили в Планировщике — выключите и включите автозапуск здесь"),
+        (Task::Stale, _) => (false, "Задача моста указывает на другую копию RustyCH — выключите и включите автозапуск здесь"),
+        (Task::Ok, _) if r.watching => (true, "Мост стартует сразу при входе в Windows, раньше Claude, и сам поднимается, если упадёт; значок в трее — следом"),
+        (Task::Ok, _) => (true, "Мост стартует сразу при входе в Windows; сторож, который поднимает упавший мост, сейчас не запущен — заработает после входа"),
     }
 }
 
@@ -880,8 +887,14 @@ mod tests {
 
     #[test]
     fn autostart_step_done_only_when_both_parts_exist() {
-        assert!(autostart_note(true, Some((true, true))).0);
-        for (on, real) in [(false, Some((true, true))), (true, None), (true, Some((false, true))), (true, Some((true, false)))] {
+        use winsys::{Auto, Task};
+        let ok = Auto { task: Task::Ok, run: true, watching: true };
+        assert!(autostart_note(true, Some(ok)).0);
+        assert!(autostart_note(true, Some(Auto { watching: false, ..ok })).0);
+        for (on, real) in [
+            (false, Some(ok)), (true, None), (true, Some(Auto { run: false, ..ok })),
+            (true, Some(Auto { task: Task::Missing, ..ok })), (true, Some(Auto { task: Task::Disabled, ..ok })), (true, Some(Auto { task: Task::Stale, ..ok })),
+        ] {
             assert!(!autostart_note(on, real).0, "{on} {real:?}");
         }
     }

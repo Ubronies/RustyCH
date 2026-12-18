@@ -40,6 +40,7 @@ fn main() {
     }
     match args.first().map(String::as_str) {
         Some("--bridge") => return bridge_main(),
+        Some(winsys::SUPERVISE) => return link::supervise(),
         Some(install::UNINSTALL_ARG) => return install::uninstall(),
         _ => {}
     }

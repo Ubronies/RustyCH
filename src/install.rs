@@ -162,11 +162,12 @@ pub fn uninstall() {
     let note = if guard_on { "\n\nПравила брандмауэра и прокси Claude Desktop от RustyCH тоже будут сняты — Windows попросит права администратора." } else { "" };
     if message(&format!("Удалить RustyCH?{note}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     crate::tray::ask_running_to_quit();
+    // сначала автозапуск со сторожем: иначе сторож поднимет мост обратно и не даст удалить файлы
+    let _ = winsys::set_autostart(false);
     // мост — отдельный процесс из папки установки: без остановки его файл не удалить
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
     let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
-    let _ = winsys::set_autostart(false);
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());
     let _ = std::fs::remove_dir(rusty_inc()); // только если там больше нет моих программ

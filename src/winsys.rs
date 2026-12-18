@@ -55,27 +55,82 @@ fn check(r: u32) -> io::Result<()> {
 }
 
 const TASK: &str = r"Rusty Inc\RustyCH";
+/// Аргумент сторожа моста (см. `link::supervise`).
+pub const SUPERVISE: &str = "--supervise";
 
-/// Автозапуск из двух частей. Мост — задача Планировщика «при входе»: срабатывает сразу, раньше очереди
-/// ключа Run (тот ждёт Проводник и задержку, вместе с самим Claude), так Claude не стартует раньше моста.
-/// Задачу на свой вход Windows даёт создать без прав администратора. Значок в трее — обычный ключ Run;
-/// он же запустит мост, если задача не создалась.
+/// Автозапуск из двух частей. Мост — задача Планировщика «при входе» со сторожем: срабатывает сразу, раньше
+/// очереди ключа Run (тот ждёт Проводник и задержку, вместе с самим Claude), так Claude не стартует раньше моста;
+/// сторож поднимает мост и после падения, без значка. Задачу на свой вход Windows даёт создать без прав
+/// администратора. Значок в трее — обычный ключ Run; он же запустит мост, если задача не создалась.
 pub fn set_autostart(on: bool) -> io::Result<()> {
     if !on {
+        stop_supervisor();
         let _ = schtasks(&["/Delete", "/TN", TASK, "/F"]);
         return set_run(false);
     }
-    let bridge = crate::link::bridge_exe();
+    let me = std::env::current_exe()?;
     // задача не создалась — не беда: мост поднимет значок, чуть позже; окно покажет это по autostart_state
-    let _ = make_task(TASK, &bridge.display().to_string(), "--bridge");
+    if make_task(TASK, &me.display().to_string(), SUPERVISE).is_ok() {
+        // сторож из прежней версии держит её файл (.old после обновления): сменить на этот exe
+        stop_supervisor();
+        for _ in 0..10 {
+            crate::update::cleanup(&me);
+            if !crate::update::old_path(&me).exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let _ = schtasks(&["/Run", "/TN", TASK]);
+    }
     set_run(true)
 }
 
-/// На деле: (задача моста есть, ключ Run указывает на эту программу).
-pub fn autostart_state() -> (bool, bool) {
-    let task = schtasks(&["/Query", "/TN", TASK]).is_ok();
-    let want = std::env::current_exe().map(|e| format!("\"{}\" --tray", e.display())).unwrap_or_default();
-    (task, run_value().is_some_and(|v| v.eq_ignore_ascii_case(&want)))
+/// Погасить сторожа (мост при этом живёт). Нет задачи или сторожа — ничего.
+pub fn stop_supervisor() { let _ = schtasks(&["/End", "/TN", TASK]); }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task { Missing, Disabled, Stale, Ok }
+
+/// Автозапуск на деле.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Auto {
+    pub task: Task,
+    /// ключ Run указывает на эту программу
+    pub run: bool,
+    /// сторож моста сейчас работает
+    pub watching: bool,
+}
+
+pub fn autostart_state() -> Auto {
+    let me = std::env::current_exe().unwrap_or_default();
+    let task = match task_xml() {
+        Some(x) => task_state(&x, &me.display().to_string()),
+        // файл задачи не прочесть — хотя бы есть ли она
+        None if schtasks(&["/Query", "/TN", TASK]).is_ok() => Task::Ok,
+        None => Task::Missing,
+    };
+    let want = format!("\"{}\" --tray", me.display());
+    Auto { task, run: run_value().is_some_and(|v| v.eq_ignore_ascii_case(&want)), watching: crate::link::supervisor_running() }
+}
+
+/// XML задачи как её хранит Планировщик (UTF-16LE). Вывод `schtasks /XML` не годится: он в OEM-кодировке,
+/// кириллица в пути пропадёт.
+fn task_xml() -> Option<String> {
+    let root = std::env::var_os("SystemRoot")?;
+    let b = std::fs::read(std::path::Path::new(&root).join("System32").join("Tasks").join(TASK)).ok()?;
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&w).trim_start_matches('\u{feff}').to_owned())
+}
+
+/// Отключена ли задача (в Планировщике кнопкой «Отключить») и запускает ли она сторожа из этой копии.
+fn task_state(xml: &str, exe: &str) -> Task {
+    let tag = |t: &str| {
+        let (_, rest) = xml.split_once(&format!("<{t}>"))?;
+        let (v, _) = rest.split_once(&format!("</{t}>"))?;
+        Some(v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"))
+    };
+    // <Enabled> есть и у триггера; отключение задачи пишется в <Settings>
+    if xml.split_once("<Settings>").is_some_and(|(_, s)| s.contains("<Enabled>false</Enabled>")) { return Task::Disabled; }
+    let cmd_ok = tag("Command").is_some_and(|c| c.trim().trim_matches('"').to_lowercase() == exe.to_lowercase());
+    if cmd_ok && tag("Arguments").is_some_and(|a| a.trim() == SUPERVISE) { Task::Ok } else { Task::Stale }
 }
 
 fn run_value() -> Option<String> {
@@ -102,10 +157,10 @@ fn make_task(name: &str, exe: &str, args: &str) -> io::Result<()> {
     // ExecutionTimeLimit PT0S: по умолчанию Планировщик убивает задачу через 72 часа; Priority 5 — обычный, по умолчанию «ниже обычного»
     let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>RustyCH: мост Claude сразу при входе в Windows</Description></RegistrationInfo>
+  <RegistrationInfo><Description>RustyCH: мост Claude сразу при входе в Windows и снова, если упадёт</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+  <Settings><StartWhenAvailable>true</StartWhenAvailable><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
   <Actions Context="Author"><Exec><Command>{e}</Command><Arguments>{a}</Arguments></Exec></Actions>
 </Task>"#, u = x(&user), e = x(exe), a = x(args));
     // schtasks /XML понимает только UTF-16 с BOM
@@ -178,5 +233,24 @@ fn runas(exe: &std::path::Path, args: &str) -> Option<windows_sys::Win32::Founda
         si.fMask = SEE_MASK_NOCLOSEPROCESS;
         (si.lpVerb, si.lpFile, si.lpParameters, si.nShow) = (verb.as_ptr(), file.as_ptr(), params.as_ptr(), 1);
         (ShellExecuteExW(&mut si) != 0 && !si.hProcess.is_null()).then_some(si.hProcess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_state_sees_disabled_and_foreign_copy() {
+        let exe = r"C:\Users\Я\AppData\Local\Rusty Inc\RustyCH\RustyCH.exe";
+        let xml = |enabled: &str, cmd: &str, args: &str| format!(
+            "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><StartWhenAvailable>true</StartWhenAvailable>{enabled}</Settings>\
+             <Actions><Exec><Command>{cmd}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>");
+        assert_eq!(task_state(&xml("", exe, SUPERVISE), exe), Task::Ok);
+        assert_eq!(task_state(&xml("", &format!("\"{exe}\""), SUPERVISE), &exe.to_lowercase()), Task::Ok);
+        assert_eq!(task_state(&xml("<Enabled>false</Enabled>", exe, SUPERVISE), exe), Task::Disabled);
+        assert_eq!(task_state(&xml("", r"D:\old\RustyCH.exe", SUPERVISE), exe), Task::Stale);
+        // задача из 0.4.0: сразу мост, без сторожа
+        assert_eq!(task_state(&xml("", r"C:\x\bridge\RustyCH-bridge.exe", "--bridge"), exe), Task::Stale);
     }
 }

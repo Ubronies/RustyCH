@@ -97,7 +97,7 @@ pub fn latest() -> Result<Option<Release>, String> {
     }
 }
 
-fn old_path(exe: &Path) -> PathBuf { exe.with_extension("exe.old") }
+pub fn old_path(exe: &Path) -> PathBuf { exe.with_extension("exe.old") }
 
 /// Скачанное совпадает с дайджестом GitHub («sha256:<hex>»).
 pub fn verify(bytes: &[u8], digest: &str) -> Result<(), String> {

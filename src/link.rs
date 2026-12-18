@@ -20,6 +20,7 @@ pub enum Cmd { Reload, Check, Relock, Quit }
 
 const CMDS: [(Cmd, &str); 4] = [(Cmd::Reload, "reload"), (Cmd::Check, "check"), (Cmd::Relock, "relock"), (Cmd::Quit, "quit")];
 const MUTEX: &str = r"Local\RustyCH.bridge";
+const SUPERVISOR: &str = r"Local\RustyCH.supervisor";
 /// Снимок старше — моста нет (умер или завис).
 const STALE_S: u64 = 5;
 
@@ -36,14 +37,57 @@ pub fn bridge_exe() -> PathBuf {
 // ─── сторона моста ───────────────────────────────────────────────
 
 /// Один мост на сессию. false — уже есть другой.
-pub fn claim() -> bool {
+pub fn claim() -> bool { claim_mutex(MUTEX) }
+
+fn claim_mutex(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     // SAFETY: имя с NUL; хэндл держим до конца процесса
     unsafe {
-        let m = CreateMutexW(std::ptr::null(), 0, wide(MUTEX).as_ptr());
+        let m = CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr());
         !m.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
     }
 }
+
+fn held(name: &str) -> bool {
+    // SAFETY: имя с NUL, хэндл закрываем сразу
+    unsafe {
+        let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr());
+        if m.is_null() { return false; }
+        CloseHandle(m);
+        true
+    }
+}
+
+// ─── сторож ──────────────────────────────────────────────────────
+
+/// Сторож (`RustyCH.exe --supervise`, его запускает задача Планировщика при входе): поднимает мост сразу
+/// и снова, если тот упал, — даже когда значка в трее нет. Живёт в основном exe, а не в файле моста:
+/// иначе окно не смогло бы обновить мост копированием. Мост — его дочерний процесс, но `schtasks /End`
+/// гасит только сам сторож, мост живёт дальше.
+pub fn supervise() {
+    if !claim_mutex(SUPERVISOR) { return; }
+    let me = std::env::current_exe().unwrap_or_default();
+    // наш файл переименован в .old — программу обновили: не тащить старую копию в мост, новое окно перезапустит сторожа
+    if me.extension().is_some_and(|e| e.eq_ignore_ascii_case("old")) { return; }
+    let mut miss = 2u8; // первый круг — сразу
+    loop {
+        if running() { miss = 0; } else {
+            miss += 1;
+            // два промаха подряд (10 с): мост мог просто перезапускаться окном
+            if miss >= 2 {
+                miss = 0;
+                match start() {
+                    Ok(()) => crate::journal::add(crate::journal::Level::Info, "Сторож запустил мост"),
+                    Err(e) => crate::journal::add(crate::journal::Level::Bad, format!("Сторож не смог запустить мост: {e}")),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Сторож работает.
+pub fn supervisor_running() -> bool { held(SUPERVISOR) }
 
 /// Писать снимок раз в секунду (через .tmp: окно не прочтёт половину файла).
 pub async fn publish() {
@@ -74,15 +118,7 @@ pub fn serve(on: impl Fn(Cmd) + Send + 'static) {
 // ─── сторона окна ────────────────────────────────────────────────
 
 /// Мост запущен (держит свой мьютекс).
-pub fn running() -> bool {
-    // SAFETY: имя с NUL, хэндл закрываем сразу
-    unsafe {
-        let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(MUTEX).as_ptr());
-        if m.is_null() { return false; }
-        CloseHandle(m);
-        true
-    }
-}
+pub fn running() -> bool { held(MUTEX) }
 
 /// Свежий снимок моста; None — моста нет или он молчит.
 pub fn status() -> Option<Snap> {
