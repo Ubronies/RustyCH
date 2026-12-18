@@ -180,3 +180,7 @@ TPM и Диспетчер учётных данных — запускайте �
 
 Очистка Claude, архив чатов и идея обхода VPN перенесены из [Clod Helper](LICENSE-ClodHelper) (MIT).
 Интерфейс — [Slint](https://slint.dev). Страна и сеть IP — [ip2location.io](https://www.ip2location.io).
+
+## Лицензия
+
+[MIT](LICENSE). Код, перенесённый из Clod Helper, — под его лицензией MIT: [LICENSE-ClodHelper](LICENSE-ClodHelper).
