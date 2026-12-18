@@ -42,10 +42,7 @@ impl Upstream {
             else if let Some(r) = raw.strip_prefix("socks5://").or_else(|| raw.strip_prefix("socks5h://")) { (Kind::Socks5, r) }
             else if raw.contains("://") { return Err("Поддерживаются только http:// и socks5://".into()) }
             else { (Kind::Http, raw) };
-        let rest = rest.trim_end_matches('/');
-        let (auth, addr) = match rest.rfind('@') { Some(i) => (&rest[..i], &rest[i + 1..]), None => ("", rest) };
-        let (user, pass) = auth.split_once(':').unwrap_or((auth, ""));
-        let (host, port) = addr.rsplit_once(':').ok_or("Не указан порт: нужно ip:порт")?;
+        let (user, pass, host, port) = split_parts(rest.trim_end_matches('/'))?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let port: u16 = port.parse().map_err(|_| "Порт — число от 1 до 65535")?;
         if host.is_empty() || port == 0 { return Err("Нет адреса прокси".into()); }
@@ -56,6 +53,52 @@ impl Upstream {
     pub fn label(&self) -> String {
         let k = match self.kind { Kind::Http => "HTTP", Kind::Socks5 => "SOCKS5" };
         format!("{k} · {}:{}", self.host, self.port)
+    }
+}
+
+fn is_port(p: &str) -> bool { p.parse::<u16>().is_ok_and(|n| n > 0) }
+/// Похоже на адрес, а не на логин: IP, домен с точкой, IPv6 в скобках, localhost.
+fn is_host(h: &str) -> bool { h.contains('.') || h.starts_with('[') || h.eq_ignore_ascii_case("localhost") }
+fn is_ipv4(h: &str) -> bool { h.parse::<std::net::Ipv4Addr>().is_ok() }
+
+/// Разложить строку без схемы на (логин, пароль, адрес, порт). Кроме `логин:пароль@ip:порт` — форматы
+/// прокси-магазинов: `ip:порт:логин:пароль`, `логин:пароль:ip:порт`, `ip:порт@логин:пароль`, `ip:порт логин:пароль`.
+fn split_parts(s: &str) -> Result<(&str, &str, &str, &str), String> {
+    fn hp(t: &str) -> Option<(&str, &str)> { t.rsplit_once(':').filter(|(h, p)| is_host(h) && is_port(p)) }
+    if let Some((a, b)) = s.split_once(char::is_whitespace) {
+        let (b, a) = (b.trim(), a.trim());
+        let ((h, p), cred) = if let Some(x) = hp(a) { (x, b) } else { (hp(b).ok_or("Не понял строку прокси")?, a) };
+        let (u, pw) = cred.split_once(':').unwrap_or((cred, ""));
+        return Ok((u, pw, h, p));
+    }
+    if let Some(i) = s.rfind('@') {
+        let (l, r) = (&s[..i], &s[i + 1..]);
+        // ip:порт@логин:пароль
+        let (auth, addr) = if hp(r).is_none() && hp(l).is_some() { (r, l) } else { (l, r) };
+        let (u, pw) = auth.split_once(':').unwrap_or((auth, ""));
+        let (h, p) = addr.rsplit_once(':').ok_or("Не указан порт: нужно ip:порт")?;
+        return Ok((u, pw, h, p));
+    }
+    if s.starts_with('[') {
+        let (h, p) = s.rsplit_once(':').ok_or("Не указан порт: нужно ip:порт")?;
+        return Ok(("", "", h, p));
+    }
+    let v: Vec<&str> = s.split(':').collect();
+    let n = v.len();
+    if n < 2 { return Err("Не указан порт: нужно ip:порт".into()); }
+    if n == 2 { return Ok(("", "", v[0], v[1])); }
+    // пароль — всё между логином и адресом в конце (может содержать двоеточия)
+    let mid = || &s[v[0].len() + 1..s.len() - v[n - 2].len() - v[n - 1].len() - 2];
+    let head = (is_host(v[0]) && is_port(v[1])).then_some(());
+    let back = (n >= 4 && is_host(v[n - 2]) && is_port(v[n - 1])).then_some(());
+    match (head, back) {
+        // оба прочтения возможны: адресом считаем то, что похоже на IP; иначе — первое, так чаще у магазинов
+        (Some(()), Some(())) if !is_ipv4(v[0]) && is_ipv4(v[n - 2]) => Ok((v[0], mid(), v[n - 2], v[n - 1])),
+        // ip:порт:логин:пароль — всё после третьего двоеточия пароль
+        (Some(()), _) => Ok((v[2], if n > 3 { &s[v[0].len() + v[1].len() + v[2].len() + 3..] } else { "" }, v[0], v[1])),
+        // логин:пароль:ip:порт — пароль может содержать двоеточия
+        (None, Some(())) => Ok((v[0], mid(), v[n - 2], v[n - 1])),
+        _ => Err("Не понял строку прокси: нужно ip:порт, логин:пароль@ip:порт или ip:порт:логин:пароль".into()),
     }
 }
 
@@ -176,5 +219,23 @@ mod tests {
         assert!(Upstream::parse("https://x:1").is_err());
         assert!(Upstream::parse("http://1.2.3.4").is_err());
         assert!(!Upstream::parse("http://u:secret@1.2.3.4:1").unwrap().label().contains("secret"));
+    }
+
+    #[test]
+    fn parses_proxy_shop_formats() {
+        let t = |s: &str| { let u = Upstream::parse(s).unwrap(); (u.host, u.port, u.user, u.pass) };
+        let want = ("1.2.3.4".to_string(), 8000, "user".to_string(), "pa:ss".to_string());
+        assert_eq!(t("1.2.3.4:8000:user:pa:ss"), want);
+        assert_eq!(t("user:pa:ss:1.2.3.4:8000"), want);
+        assert_eq!(t("1.2.3.4:8000@user:pa:ss"), want);
+        assert_eq!(t("user:pa:ss@1.2.3.4:8000"), want);
+        assert_eq!(t("1.2.3.4:8000 user:pa:ss"), want);
+        assert_eq!(t("socks5://1.2.3.4:8000:user:pa:ss").0, "1.2.3.4");
+        assert_eq!(t("proxy.example.com:3128:u:p"), ("proxy.example.com".into(), 3128, "u".into(), "p".into()));
+        assert_eq!(t("[2001:db8::1]:1080").1, 1080);
+        assert_eq!(t("localhost:3128").0, "localhost");
+        // логин:пароль — не прокси (раньше читалось как адрес «admin», порт 1234)
+        assert!(Upstream::parse("admin:1234:x").is_err());
+        assert!(Upstream::parse("1.2.3.4").is_err());
     }
 }

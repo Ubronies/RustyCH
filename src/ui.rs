@@ -394,13 +394,14 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     // журнал: общий файл, туда пишут и окно, и мост
     // разбор журнала (до 96 КБ) — только когда он на экране
     if a.get_page() == 4 {
-        let ev: Vec<EventRow> = journal::list().into_iter().map(|e| EventRow {
+        // столько последних, сколько влезает в окно без прокрутки; весь журнал — файл в папке данных
+        let ev: Vec<EventRow> = journal::list().into_iter().take(14).map(|e| EventRow {
             time: e.time.into(), text: e.text.into(),
             level: match e.level { Level::Info => 0, Level::Good => 1, Level::Warn => 2, Level::Bad => 3 },
         }).collect();
         a.set_events(model(ev));
     }
-    let hs: Vec<HostRow> = sn.as_ref().map(|x| x.hosts.iter().map(|h| HostRow {
+    let hs: Vec<HostRow> = sn.as_ref().map(|x| x.hosts.iter().take(15).map(|h| HostRow {
         host: h.host.clone().into(), via: h.via_proxy, count: h.count as i32, ago: ago(h.secs_ago).into(),
     }).collect()).unwrap_or_default();
     a.set_hosts(model(hs));
@@ -464,7 +465,7 @@ fn check_update() {
                     let hidden = win().is_none_or(|w| !w.window().is_visible());
                     if hidden { restart_when_idle(); }
                 }
-                Ok(None) => upd(|u| { u.busy = false; u.text = format!("Версия {VERSION}, последняя. Проверено в {}", &when[..5.min(when.len())]); }),
+                Ok(None) => upd(|u| { u.busy = false; u.text = format!("Версия {VERSION}, последняя. Проверено в {}", when.get(11..16).unwrap_or(&when)); }),
                 Err(e) => {
                     journal::add(Level::Warn, format!("Обновление не удалось: {e}"));
                     upd(|u| { u.busy = false; u.text = format!("Не удалось: {e}"); });
@@ -609,7 +610,12 @@ fn wire(w: &MainWindow) {
         let r = edit_proxies(|v| {
             let before = v.len();
             let mut err = String::new();
-            for line in text.split([',', ';', ' ', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
+            // «ip:порт логин:пароль» — один прокси; иначе пробелы делят список
+            let words = text.split([',', ';', '\n']).map(str::trim).filter(|l| !l.is_empty()).flat_map(|l| match Upstream::parse(l) {
+                Ok(_) => vec![l],
+                Err(_) => l.split_whitespace().collect(),
+            });
+            for line in words {
                 match Upstream::parse(line) {
                     // повторы в списке пропускаем молча, остальное добавляем
                     Ok(u) if v.contains(&u) => {}
