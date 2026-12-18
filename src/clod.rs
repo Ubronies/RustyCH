@@ -133,7 +133,7 @@ fn parse(out: &str, env: bool) -> Found {
 fn env_is_clod() -> bool { crate::envvar::get("HTTPS_PROXY").is_some_and(|v| points_to_clod(&v)) }
 
 /// Папки с настройками Clod Helper удаляем, только когда прокси уже есть в RustyCH: иначе их не импортировать.
-fn dirs_ok() -> bool { !crate::config::load().proxies.is_empty() }
+fn dirs_ok() -> bool { !crate::config::load().upstreams().is_empty() }
 
 /// Найти следы (только чтение).
 pub fn scan() -> Found {

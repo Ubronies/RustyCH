@@ -156,7 +156,9 @@ fn message(text: &str, flags: u32) -> i32 {
 /// без прокси не выйдет к Anthropic вообще), автозапуск, ярлыки, настройки.
 pub fn uninstall() {
     let port = crate::config::load().port;
-    let guard_on = crate::guard::exists(crate::guard::RULE_NET) || crate::guard::exists(crate::guard::RULE_UDP) || crate::guard::policy_ours(port);
+    let guard_on = crate::guard::exists(crate::guard::RULE_NET) || crate::guard::exists(crate::guard::RULE_UDP)
+        // любая политика на 127.0.0.1: и на старый порт RustyCH (сменили порт после уборки Clod Helper) — после удаления этот мост мёртв
+        || matches!(crate::guard::policy(), crate::guard::Policy::Local(_));
     let note = if guard_on { "\n\nПравила брандмауэра и прокси Claude Desktop от RustyCH тоже будут сняты — Windows попросит права администратора." } else { "" };
     if message(&format!("Удалить RustyCH?{note}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     crate::tray::ask_running_to_quit();

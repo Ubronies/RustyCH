@@ -186,8 +186,6 @@ fn ago(s: u64) -> String {
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::new(VecModel::from(v)) }
 fn strings(v: &[&str]) -> ModelRc<SharedString> { model(v.iter().map(|s| SharedString::from(*s)).collect()) }
 
-fn proxies_now() -> Vec<Upstream> { config::load().upstreams() }
-
 /// Раз в секунду: снимок моста, значок трея, окно (если видно), мост и обновления по расписанию.
 fn tick() {
     let n = SECS.with(|c| { c.set(c.get() + 1); c.get() });
@@ -517,12 +515,22 @@ fn explorer(p: std::path::PathBuf) {
     let _ = std::process::Command::new("explorer").arg(p).spawn();
 }
 
-fn set_proxies(v: Vec<Upstream>) {
-    let urls: Vec<String> = v.iter().map(crate::core::url_of).collect();
-    config::update(|s| s.set_proxy_urls(&urls));
+/// Правка списка прокси в той же записи, что и чтение: файл не прочитался — правки нет (None),
+/// иначе список, собранный из пустых настроек, лёг бы поверх настоящих прокси.
+fn edit_proxies<R>(f: impl FnOnce(&mut Vec<Upstream>) -> R) -> Option<R> {
+    let mut out = None;
+    config::update(|s| {
+        let mut v = s.upstreams();
+        let before = v.clone();
+        out = Some(f(&mut v));
+        if v != before { s.set_proxy_urls(&v.iter().map(crate::core::url_of).collect::<Vec<_>>()); }
+    });
     // мост перечитает настройки и сам проверит новый список
-    link::send(Cmd::Reload);
+    if out.is_some() { link::send(Cmd::Reload); }
+    out
 }
+
+const NOT_READ: &str = "Настройки не прочитались, попробуйте ещё раз";
 
 // ─── колбэки ─────────────────────────────────────────────────────
 
@@ -531,51 +539,55 @@ fn wire(w: &MainWindow) {
     a.on_check_now(|| { link::send(Cmd::Check); });
     a.on_add_proxy(|text| {
         let Some(w) = win() else { return };
-        let mut v = proxies_now();
-        let before = v.len();
-        let mut err = String::new();
-        for line in text.split([',', ';', ' ', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
-            match Upstream::parse(line) {
-                // повторы в списке пропускаем молча, остальное добавляем
-                Ok(u) if v.contains(&u) => {}
-                Ok(u) => v.push(u),
-                Err(e) => { err = e; break; }
+        let r = edit_proxies(|v| {
+            let before = v.len();
+            let mut err = String::new();
+            for line in text.split([',', ';', ' ', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
+                match Upstream::parse(line) {
+                    // повторы в списке пропускаем молча, остальное добавляем
+                    Ok(u) if v.contains(&u) => {}
+                    Ok(u) => v.push(u),
+                    Err(e) => { err = e; break; }
+                }
             }
-        }
-        if err.is_empty() && v.len() == before { err = "Такой прокси уже есть".into(); }
-        if err.is_empty() {
-            let n = v.len();
-            set_proxies(v);
-            journal::add(Level::Info, format!("Прокси добавлен, всего {n}"));
-        }
+            if err.is_empty() && v.len() == before { err = "Такой прокси уже есть".into(); }
+            // ошибка в строке — не сохраняем ничего из вставленного
+            if !err.is_empty() { v.truncate(before); }
+            (err, v.len())
+        });
+        let err = match r {
+            None => NOT_READ.to_string(),
+            Some((e, n)) => { if e.is_empty() { journal::add(Level::Info, format!("Прокси добавлен, всего {n}")); } e }
+        };
         w.global::<App>().set_add_error(err.into());
         fill(&w);
     });
     a.on_remove_proxy(|i| {
-        let mut v = proxies_now();
-        if (i as usize) < v.len() {
-            let u = v.remove(i as usize);
+        if let Some(Some(u)) = edit_proxies(|v| ((i as usize) < v.len()).then(|| v.remove(i as usize))) {
             journal::add(Level::Info, format!("Прокси {} удалён", u.label()));
-            set_proxies(v);
         }
     });
     a.on_make_main(|i| {
-        let mut v = proxies_now();
-        if (i as usize) < v.len() && i > 0 {
+        let main = edit_proxies(|v| ((i as usize) < v.len() && i > 0).then(|| {
             let u = v.remove(i as usize);
-            journal::add(Level::Info, format!("Основной теперь {}", u.label()));
-            v.insert(0, u);
-            set_proxies(v);
-        }
+            v.insert(0, u.clone());
+            u
+        }));
+        if let Some(Some(u)) = main { journal::add(Level::Info, format!("Основной теперь {}", u.label())); }
     });
     a.on_import_clod(|| {
-        let mut v = proxies_now();
-        let before = v.len();
-        for u in config::clod_helper_proxies().iter().filter_map(|s| Upstream::parse(s).ok()) {
-            if !v.contains(&u) { v.push(u); }
+        let from = config::clod_helper_proxies();
+        let n = edit_proxies(|v| {
+            let before = v.len();
+            for u in from.iter().filter_map(|s| Upstream::parse(s).ok()) {
+                if !v.contains(&u) { v.push(u); }
+            }
+            v.len() - before
+        });
+        match n {
+            Some(n) => journal::add(Level::Info, format!("Из Clod Helper добавлено прокси: {n}")),
+            None => journal::add(Level::Bad, format!("Прокси из Clod Helper не добавлены: {}", NOT_READ.to_lowercase())),
         }
-        journal::add(Level::Info, format!("Из Clod Helper добавлено прокси: {}", v.len() - before));
-        set_proxies(v);
     });
     a.on_set_allow_other(|on| {
         config::update(|s| s.allow_other_ip = on);
