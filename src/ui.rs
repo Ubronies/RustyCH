@@ -206,7 +206,7 @@ fn tick() {
     let guard_ok = g.ok();
     // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
     let st = status(sn.as_ref(), s.upstreams().len(), guard_ok, env_ok);
-    let icon = match st.level { 0 => State::Good, 2 => State::Bad, _ => State::Warn };
+    let icon = match st.level { 0 => State::Good, 1 => State::Warn, _ => State::Bad }; // 3 — прокси нет, Claude без сети
     if LAST_ICON.with(|l| l.replace(Some(icon))) != Some(icon) {
         tray::set_status(trayicon::render(icon, tray::icon_size()), &format!("RustyCH: {}", st.headline));
     }
@@ -496,10 +496,14 @@ fn scan_tools() {
     });
 }
 
+/// Один поиск за раз и не во время уборки: иначе устаревший список «до уборки» перезапишет свежий.
 fn scan_clod() {
+    static SCANNING: AtomicBool = AtomicBool::new(false);
+    if TOOLS.with(|t| t.borrow().clod_busy) || SCANNING.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(|| {
         let f = clod::scan();
-        later(move || tools(|t| t.clod = Some(f)));
+        SCANNING.store(false, Ordering::SeqCst);
+        later(move || tools(|t| if !t.clod_busy { t.clod = Some(f) }));
     });
 }
 

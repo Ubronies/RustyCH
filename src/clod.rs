@@ -147,8 +147,10 @@ pub fn clean(port: u16) -> Result<Found, String> {
     let before = scan();
     if before.admin {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if crate::winsys::run_elevated(&exe, &format!("{ELEVATED_ARG} {port}")).is_none() {
-            return Err("Права администратора не выданы, ничего не изменено".into());
+        match crate::winsys::run_elevated(&exe, &format!("{ELEVATED_ARG} {port}")) {
+            None => return Err("Права администратора не выданы, ничего не изменено".into()),
+            Some(0) => {}
+            Some(c) => return Err(format!("Часть с правами администратора не сработала (код {c}), остальное не трогал")),
         }
     }
     ps("user", "", dirs_ok())?;
@@ -156,9 +158,10 @@ pub fn clean(port: u16) -> Result<Found, String> {
     Ok(scan())
 }
 
-/// В копии с правами администратора. Политика Desktop: включена защита RustyCH — ставим наш мост, иначе убираем.
+/// В копии с правами администратора. Политика Desktop переводится на наш мост (он слушает всегда, пока работает
+/// мост), а не удаляется: без политики Desktop пошёл бы напрямую, с настоящего IP.
 pub fn clean_elevated(port: Option<u16>) -> i32 {
-    let ours = port.filter(|_| crate::guard::exists(crate::guard::RULE_NET)).map(crate::guard::policy_url).unwrap_or_default();
+    let ours = port.map(crate::guard::policy_url).unwrap_or_default();
     match ps("admin", &ours, false) { Ok(_) => 0, Err(_) => 1 }
 }
 

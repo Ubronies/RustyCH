@@ -617,17 +617,20 @@ component Tools inherits VerticalLayout {
                 for l in App.clod-items: Caption { text: "– " + l; wrap: word-wrap; }
             }
             if App.clod-msg != "": HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; Caption { text: App.clod-msg; color: Theme.text; wrap: word-wrap; } }
+            // без рабочего прокси в RustyCH уборка оставит Claude без сети: мост Clod Helper остановится, а наш не выпустит
+            if !App.proxy-ok && (App.clod-any || App.clod-installed): HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px;
+                Caption { text: "Сначала шаг 1 на «Обзоре»: добавь рабочий прокси. Иначе после уборки Claude останется без сети."; color: Theme.orange; wrap: word-wrap; } }
             HorizontalLayout {
                 padding: 14px; padding-top: 0px; padding-left: 62px; spacing: 10px; alignment: start;
                 if App.clod-any: Button {
                     text: App.clod-busy ? "Убираю…" : "Убрать" + (App.clod-admin ? " (Windows спросит права)" : "");
                     glyph: "\u{E74D}";
-                    enabled: !App.clod-busy;
+                    enabled: !App.clod-busy && App.proxy-ok;
                     clicked => { App.clod-clean(); }
                 }
                 if App.clod-installed: Button {
                     text: "Удалить программу Clod Helper";
-                    enabled: !App.clod-busy;
+                    enabled: !App.clod-busy && App.proxy-ok;
                     clicked => { App.clod-uninstall(); }
                 }
             }
@@ -749,7 +752,7 @@ export component MainWindow inherits Window {
             padding: 12px; padding-top: 16px; spacing: 2px;
             HorizontalLayout {
                 padding-left: 6px; padding-bottom: 14px; spacing: 10px;
-                Mark { tint: status; dot: App.level == 1 || App.level == 2; }
+                Mark { tint: App.level == 3 ? Theme.red : status; dot: App.level != 0; }
                 VerticalLayout { alignment: center; spacing: 0px;
                     Heading { text: "RustyCH"; font-size: Theme.display; }
                     Caption { text: "Claude на одном IP"; } }
