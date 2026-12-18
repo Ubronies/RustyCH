@@ -46,7 +46,8 @@ fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
 
 impl Settings {
-    pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, auto_update: true, ..Default::default() } }
+    /// Новая установка: автозапуск включён — иначе после перезагрузки Claude без сети, пока не откроешь окно.
+    pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, auto_update: true, autostart: true, ..Default::default() } }
 
     /// Строки прокси в открытом виде; битые (чужой ПК, другой пользователь) пропускаются.
     pub fn proxy_urls(&self) -> Vec<String> { self.proxies.iter().filter_map(|s| unseal(s)).collect() }

@@ -58,6 +58,8 @@ thread_local! {
     static LAST_LEVEL: Cell<i32> = const { Cell::new(-1) };
     static SECS: Cell<u64> = const { Cell::new(0) };
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
+    /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
+    static AUTO: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
@@ -78,8 +80,11 @@ pub fn run(hidden: bool, after: bool) {
     let settings = config::load();
     if install::is_installed() { install::refresh_icons_if_updated(); }
     // автозапуск указывает на текущий exe: после установки или переноса путь обновится сам
-    // фоном: schtasks — это пара сотен мс, окно ждать не должно
-    if settings.autostart { std::thread::spawn(|| { let _ = winsys::set_autostart(true); }); }
+    // путь обновляем при каждом запуске (переустановка, перенос); dev-сборку из target\ в автозапуск не ставим.
+    // Фоном: schtasks — это пара сотен мс, окно ждать не должно
+    if settings.autostart && can_update() {
+        std::thread::spawn(|| { let _ = winsys::set_autostart(true); later(refresh_guard); });
+    }
     if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
     start_bridge();
 
@@ -200,6 +205,17 @@ fn flag(code: Option<&str>) -> slint::Image {
         });
     }
     Default::default()
+}
+
+/// Шаг «Запуск с Windows»: готово ли на деле и что сказать.
+fn autostart_note(on: bool, real: Option<(bool, bool)>) -> (bool, &'static str) {
+    match (on, real) {
+        (false, _) => (false, "Выключен: после перезагрузки мост не поднимется, и Claude останется без сети, пока не откроете RustyCH"),
+        (true, None) => (false, "Проверяю…"),
+        (true, Some((true, true))) => (true, "Мост стартует сразу при входе в Windows, раньше Claude; значок в трее — следом"),
+        (true, Some((false, true))) => (false, "Задача Планировщика для моста не создалась: мост поднимет значок, но позже — Claude может успеть раньше"),
+        (true, Some((_, false))) => (false, "Запись автозапуска пропала или указывает на другую копию — включите заново"),
+    }
 }
 
 /// Что в выходном IP может насторожить сайты: часовой пояс не тот, адрес в базах прокси.
@@ -402,6 +418,9 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
 
     a.set_version(VERSION.into());
     a.set_autostart(s.autostart);
+    let (ok, note) = autostart_note(s.autostart, AUTO.with(Cell::get));
+    a.set_autostart_ok(ok);
+    a.set_autostart_note(note.into());
 }
 
 // ─── обновление ──────────────────────────────────────────────────
@@ -507,12 +526,14 @@ fn refresh_guard() {
         let exe = claude_app::exe();
         let s = config::load();
         let desktop = guard::policy();
+        let auto = winsys::autostart_state();
         // Desktop смотрит в наш мост (или в чужой прокси, который мы не трогаем); сменили порт — уже нет
         let desktop_ok = guard::policy_ours(s.port) || matches!(desktop, guard::Policy::Foreign(_));
         // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
         let stale = on && ((exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
         later(move || {
             GUARD.with(|g| { let mut g = g.borrow_mut(); (g.known, g.on, g.udp, g.verified, g.stale, g.desktop) = (true, on, udp, verified, stale, desktop); });
+            AUTO.with(|a| a.set(Some(auto)));
             if let Some(w) = win() { fill(&w); }
         });
     });
@@ -798,11 +819,13 @@ fn wire(w: &MainWindow) {
         fill(&w);
     });
     a.on_set_autostart(|on| {
-        match winsys::set_autostart(on) {
-            Ok(()) => { config::update(|s| s.autostart = on); }
-            Err(e) => journal::add(Level::Bad, format!("Автозапуск не изменён: {e}")),
-        }
-        if let Some(w) = win() { fill(&w); }
+        std::thread::spawn(move || {
+            match winsys::set_autostart(on) {
+                Ok(()) => { config::update(|s| s.autostart = on); }
+                Err(e) => journal::add(Level::Bad, format!("Автозапуск не изменён: {e}")),
+            }
+            later(refresh_guard);
+        });
     });
     a.on_set_theme(|i| {
         config::update(|s| s.dark = match i { 1 => Some(false), 2 => Some(true), _ => None });
@@ -853,6 +876,14 @@ mod tests {
         assert_eq!(status(Some(&s), 1, true, true).level, 2);
         s.allow_other_ip = true;
         assert_eq!(status(Some(&s), 1, true, true).level, 0);
+    }
+
+    #[test]
+    fn autostart_step_done_only_when_both_parts_exist() {
+        assert!(autostart_note(true, Some((true, true))).0);
+        for (on, real) in [(false, Some((true, true))), (true, None), (true, Some((false, true))), (true, Some((true, false)))] {
+            assert!(!autostart_note(on, real).0, "{on} {real:?}");
+        }
     }
 
     #[test]

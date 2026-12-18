@@ -102,6 +102,8 @@ export global App {
     in property <string> version;
     in-out property <string> port-msg;
     in property <bool> autostart;
+    in property <bool> autostart-ok;     // task and Run entry really exist
+    in property <string> autostart-note;
     in property <bool> transfer-busy;
     in-out property <string> transfer-msg;
     in property <bool> transfer-bad;
@@ -389,6 +391,14 @@ component Overview inherits VerticalLayout {
                         clicked => { if App.guard-on && !App.guard-stale { App.page = 2; } else { App.guard(true); } }
                     }
                 }
+            }
+            Rectangle { height: 1px; background: Theme.separator; }
+            Step {
+                num: "4"; done: App.autostart-ok;
+                title: "Запуск с Windows";
+                sub: App.autostart-note;
+                sub-color: App.autostart-ok ? Theme.secondary : Theme.orange;
+                VerticalLayout { alignment: center; Toggle { on: App.autostart; controlled: true; toggled(v) => { App.set-autostart(v); } } }
             }
         }
     }
@@ -731,7 +741,8 @@ component Settings inherits VerticalLayout {
             Row {
                 glyph: "\u{E7E8}";
                 title: "Запускать вместе с Windows";
-                sub: "Мост работает в трее, окно не открывается.";
+                sub: App.autostart-note;
+                sub-color: App.autostart-ok ? Theme.secondary : Theme.orange;
                 VerticalLayout { alignment: center; Toggle { on: App.autostart; controlled: true; toggled(v) => { App.set-autostart(v); } } }
             }
             Rectangle { height: 1px; background: Theme.separator; }

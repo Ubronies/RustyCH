@@ -56,19 +56,35 @@ fn check(r: u32) -> io::Result<()> {
 
 const TASK: &str = r"Rusty Inc\RustyCH";
 
-/// Автозапуск: задача Планировщика «при входе» — она срабатывает сразу при входе, раньше очереди
-/// ключа Run (тот ждёт Проводник и задержку, вместе с самим Claude). Задачу на свой вход Windows даёт
-/// создать без прав администратора; не вышло — по-старому через HKCU\...\Run.
+/// Автозапуск из двух частей. Мост — задача Планировщика «при входе»: срабатывает сразу, раньше очереди
+/// ключа Run (тот ждёт Проводник и задержку, вместе с самим Claude), так Claude не стартует раньше моста.
+/// Задачу на свой вход Windows даёт создать без прав администратора. Значок в трее — обычный ключ Run;
+/// он же запустит мост, если задача не создалась.
 pub fn set_autostart(on: bool) -> io::Result<()> {
     if !on {
         let _ = schtasks(&["/Delete", "/TN", TASK, "/F"]);
         return set_run(false);
     }
-    let exe = std::env::current_exe()?;
-    match make_task(TASK, &exe.display().to_string()) {
-        Ok(()) => set_run(false),
-        Err(_) => set_run(true),
-    }
+    let bridge = crate::link::bridge_exe();
+    // задача не создалась — не беда: мост поднимет значок, чуть позже; окно покажет это по autostart_state
+    let _ = make_task(TASK, &bridge.display().to_string(), "--bridge");
+    set_run(true)
+}
+
+/// На деле: (задача моста есть, ключ Run указывает на эту программу).
+pub fn autostart_state() -> (bool, bool) {
+    let task = schtasks(&["/Query", "/TN", TASK]).is_ok();
+    let want = std::env::current_exe().map(|e| format!("\"{}\" --tray", e.display())).unwrap_or_default();
+    (task, run_value().is_some_and(|v| v.eq_ignore_ascii_case(&want)))
+}
+
+fn run_value() -> Option<String> {
+    let (key, val) = (wide(RUN), wide("RustyCH"));
+    let mut buf = vec![0u16; 1024];
+    let mut n = (buf.len() * 2) as u32;
+    // SAFETY: буфер на 1024 UTF-16 символа, размер в байтах передан
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
 }
 
 fn schtasks(args: &[&str]) -> io::Result<()> {
@@ -77,7 +93,7 @@ fn schtasks(args: &[&str]) -> io::Result<()> {
     if ok { Ok(()) } else { Err(io::Error::other("schtasks отказал")) }
 }
 
-fn make_task(name: &str, exe: &str) -> io::Result<()> {
+fn make_task(name: &str, exe: &str, args: &str) -> io::Result<()> {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(d), Ok(u)) => format!("{d}\\{u}"),
         _ => return Err(io::Error::other("неизвестен пользователь")),
@@ -86,12 +102,12 @@ fn make_task(name: &str, exe: &str) -> io::Result<()> {
     // ExecutionTimeLimit PT0S: по умолчанию Планировщик убивает задачу через 72 часа; Priority 5 — обычный, по умолчанию «ниже обычного»
     let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>RustyCH: мост Claude при входе в Windows</Description></RegistrationInfo>
+  <RegistrationInfo><Description>RustyCH: мост Claude сразу при входе в Windows</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
-  <Actions Context="Author"><Exec><Command>{e}</Command><Arguments>--tray</Arguments></Exec></Actions>
-</Task>"#, u = x(&user), e = x(exe));
+  <Actions Context="Author"><Exec><Command>{e}</Command><Arguments>{a}</Arguments></Exec></Actions>
+</Task>"#, u = x(&user), e = x(exe), a = x(args));
     // schtasks /XML понимает только UTF-16 с BOM
     let bytes: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
     let path = std::env::temp_dir().join(format!("rustych-task-{}.xml", std::process::id()));
