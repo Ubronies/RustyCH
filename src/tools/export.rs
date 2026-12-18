@@ -262,10 +262,7 @@ pub fn export() -> Result<Archive, String> {
 }
 
 pub fn export_env(env: &Env) -> Result<Archive, String> {
-    let dir = dirs::download_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
-        .ok_or("Не нашлась папка «Загрузки»")?;
-    export_to(env, &dir)
+    export_to(env, &crate::winsys::known_folder_downloads())
 }
 
 pub fn export_to(env: &Env, dir: &Path) -> Result<Archive, String> {

@@ -826,7 +826,7 @@ fn wire(w: &MainWindow) {
     a.on_clod_uninstall(|| {
         if let Err(e) = clod::uninstall_program() { tools(|t| t.clod_msg = e); }
     });
-    a.on_open_downloads(|| explorer(dirs::download_dir().unwrap_or_default()));
+    a.on_open_downloads(|| explorer(winsys::known_folder_downloads()));
     a.on_open_data(|| explorer(config::dir()));
     a.on_open_repo(|| { let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn(); });
     a.on_set_port(|text| {

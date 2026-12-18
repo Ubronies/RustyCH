@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, SHGetKnownFolderPath};
 use windows_sys::core::GUID;
 
 /// Строка для WinAPI: UTF-16 с нулём на конце.
@@ -47,6 +47,9 @@ fn known_folder(id: &GUID) -> PathBuf {
 pub fn known_folder_local_appdata() -> PathBuf { known_folder(&FOLDERID_LocalAppData) }
 /// %APPDATA% от самой Windows: переменная окружения у процесса бывает странной (MSIX-песочница).
 pub fn known_folder_roaming_appdata() -> PathBuf { known_folder(&FOLDERID_RoamingAppData) }
+pub fn known_folder_downloads() -> PathBuf { known_folder(&FOLDERID_Downloads) }
+/// Папка пользователя (C:\Users\имя).
+pub fn known_folder_profile() -> PathBuf { known_folder(&FOLDERID_Profile) }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 

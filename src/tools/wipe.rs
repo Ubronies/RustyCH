@@ -519,34 +519,29 @@ fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
 
 pub fn env() -> Env {
     let mut e = Env { os_stores: true, temp_dir: Some(std::env::temp_dir()), ..Env::default() };
-    let home = dirs::home_dir();
+    let home = crate::winsys::known_folder_profile();
 
     {
-        let local = dirs::data_local_dir();
-        let roaming = dirs::data_dir();
+        let l = crate::winsys::known_folder_local_appdata();
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(l) = &local {
-            // Store, новые версии: данные вынесены из пакета.
-            for entry in read_dir(&l.join("Claude-Data")) {
-                candidates.push(entry.path());
-            }
-            // Store, старые версии: виртуализированный %APPDATA% пакета.
-            for entry in read_dir(&l.join("Packages")) {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.starts_with("anthropicpbc.claude_") || name.starts_with("claude_") {
-                    let pkg = entry.path();
-                    candidates.push(pkg.join("LocalCache").join("Roaming").join("Claude"));
-                    e.desktop_extra.push((Group::Logs, pkg.join("LocalCache").join("Local").join("Claude").join("logs")));
-                }
-            }
-            // Журналы - в %LOCALAPPDATA%\Claude\logs. Саму папку не трогаем:
-            // в ней может стоять программа (старый установщик).
-            e.desktop_extra.push((Group::Logs, l.join("Claude").join("logs")));
-            e.code_extra.push(l.join("claude-cli-nodejs"));
+        // Store, новые версии: данные вынесены из пакета.
+        for entry in read_dir(&l.join("Claude-Data")) {
+            candidates.push(entry.path());
         }
-        if let Some(r) = &roaming {
-            candidates.push(r.join("Claude"));
+        // Store, старые версии: виртуализированный %APPDATA% пакета.
+        for entry in read_dir(&l.join("Packages")) {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("anthropicpbc.claude_") || name.starts_with("claude_") {
+                let pkg = entry.path();
+                candidates.push(pkg.join("LocalCache").join("Roaming").join("Claude"));
+                e.desktop_extra.push((Group::Logs, pkg.join("LocalCache").join("Local").join("Claude").join("logs")));
+            }
         }
+        // Журналы - в %LOCALAPPDATA%\Claude\logs. Саму папку не трогаем:
+        // в ней может стоять программа (старый установщик).
+        e.desktop_extra.push((Group::Logs, l.join("Claude").join("logs")));
+        e.code_extra.push(l.join("claude-cli-nodejs"));
+        candidates.push(crate::winsys::known_folder_roaming_appdata().join("Claude"));
         for c in candidates {
             if c.is_dir() && looks_like_user_data(&c) {
                 push_unique(&mut e.desktop_dirs, c);
@@ -562,16 +557,12 @@ pub fn env() -> Env {
             e.code_json = Some(dir.join(".claude.json"));
             e.code_json_dir = Some(dir.clone());
             e.code_dir = Some(dir);
-            if let Some(h) = &home {
-                e.code_json_extra.push(h.join(".claude.json"));
-            }
+            e.code_json_extra.push(home.join(".claude.json"));
         }
         None => {
-            if let Some(h) = &home {
-                e.code_json = Some(h.join(".claude.json"));
-                e.code_json_dir = Some(h.clone());
-                e.code_dir = Some(h.join(".claude"));
-            }
+            e.code_json = Some(home.join(".claude.json"));
+            e.code_dir = Some(home.join(".claude"));
+            e.code_json_dir = Some(home);
         }
     }
     e

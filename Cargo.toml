@@ -16,7 +16,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
 socket2 = { version = "0.6", features = ["all"] }
 base64 = "0.22"
-dirs = "5"
 # очистка Claude (перенесена из Clod Helper): процессы и архив чатов
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -33,7 +33,7 @@ fn find() -> Option<String> {
             if !line.trim().is_empty() && p.is_file() { return Some(p.to_string_lossy().into_owned()); }
         }
     }
-    let local = dirs::data_local_dir()?;
+    let local = crate::winsys::known_folder_local_appdata();
     // установщик Squirrel: в корне AnthropicClaude лежит только заглушка-запускалка, по сети ходит
     // AnthropicClaude\app-x.y.z\Claude.exe — правило UDP должно стоять на нём (новейшем)
     let squirrel = local.join("AnthropicClaude");

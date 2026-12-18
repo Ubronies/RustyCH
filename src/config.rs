@@ -61,7 +61,7 @@ impl Settings {
 }
 
 pub fn dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("RustyCH")
+    crate::winsys::known_folder_roaming_appdata().join("RustyCH")
 }
 
 fn path() -> PathBuf { dir().join("settings.json") }
@@ -160,7 +160,7 @@ pub fn unseal(stored: &str) -> Option<String> {
 
 /// Прокси из Clod Helper (%APPDATA%\Clod Helper\settings.json): основной, его резервы, потом прочие.
 pub fn clod_helper_proxies() -> Vec<String> {
-    let p = dirs::config_dir().unwrap_or_default().join("Clod Helper").join("settings.json");
+    let p = crate::winsys::known_folder_roaming_appdata().join("Clod Helper").join("settings.json");
     let Some(v) = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
         return Vec::new();
     };

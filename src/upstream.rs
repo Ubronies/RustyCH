@@ -42,11 +42,13 @@ impl Upstream {
             else if let Some(r) = raw.strip_prefix("socks5://").or_else(|| raw.strip_prefix("socks5h://")) { (Kind::Socks5, r) }
             else if raw.contains("://") { return Err("Поддерживаются только http:// и socks5://".into()) }
             else { (Kind::Http, raw) };
-        let (user, pass, host, port) = split_parts(rest.trim_end_matches('/'))?;
+        let (user, pass, host, port, url) = split_parts(rest.trim_end_matches('/'))?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let port: u16 = port.parse().map_err(|_| "Порт — число от 1 до 65535")?;
         if host.is_empty() || port == 0 { return Err("Нет адреса прокси".into()); }
-        Ok(Upstream { kind, host: host.into(), port, user: unescape(user), pass: unescape(pass) })
+        // %XX — только в записи `логин:пароль@адрес` (так её хранит url_of); у магазинов «%41» — это сам пароль
+        let un = |s: &str| if url { unescape(s) } else { s.to_string() };
+        Ok(Upstream { kind, host: host.into(), port, user: un(user), pass: un(pass) })
     }
 
     /// Для показа: без пароля.
@@ -66,7 +68,8 @@ fn is_ipv4(h: &str) -> bool { h.parse::<std::net::Ipv4Addr>().is_ok() }
 
 /// Разложить строку без схемы на (логин, пароль, адрес, порт). Кроме `логин:пароль@ip:порт` — форматы
 /// прокси-магазинов: `ip:порт:логин:пароль`, `логин:пароль:ip:порт`, `ip:порт@логин:пароль`, `ip:порт логин:пароль`.
-fn split_parts(s: &str) -> Result<(&str, &str, &str, &str), String> {
+/// Пятое в ответе: это запись `логин:пароль@адрес`, логин и пароль в ней экранированы (%XX).
+fn split_parts(s: &str) -> Result<(&str, &str, &str, &str, bool), String> {
     fn hp(t: &str) -> Option<(&str, &str)> { t.rsplit_once(':').filter(|(h, p)| is_host(h) && is_port(p)) }
     if let Some((a, b)) = s.split_once(char::is_whitespace) {
         let (b, a) = (b.trim(), a.trim());
@@ -74,35 +77,42 @@ fn split_parts(s: &str) -> Result<(&str, &str, &str, &str), String> {
         // вторая половина — тоже адрес: это два прокси через пробел, а не логин:пароль; делить будет окно
         if hp(cred).is_some() { return Err("Не понял строку прокси".into()); }
         let (u, pw) = cred.split_once(':').unwrap_or((cred, ""));
-        return Ok((u, pw, h, p));
+        return Ok((u, pw, h, p, false));
     }
     if let Some(i) = s.rfind('@') {
         let (l, r) = (&s[..i], &s[i + 1..]);
         // ip:порт@логин:пароль
-        let (auth, addr) = if hp(r).is_none() && hp(l).is_some() { (r, l) } else { (l, r) };
-        let (u, pw) = auth.split_once(':').unwrap_or((auth, ""));
-        let (h, p) = addr.rsplit_once(':').ok_or("Не указан порт: нужно ip:порт")?;
-        return Ok((u, pw, h, p));
+        let (auth, addr, url) = if hp(r).is_none() && hp(l).is_some() { (r, l, false) } else { (l, r, true) };
+        match addr.rsplit_once(':') {
+            // справа не адрес (`ss` или `ss:1.2.3.4`): @ — внутри пароля формата магазина, разбираем ниже
+            Some((h, _)) if h.contains(':') && !h.starts_with('[') => {}
+            None if s.matches(':').count() >= 3 => {}
+            None => return Err("Не указан порт: нужно ip:порт".into()),
+            Some((h, p)) => {
+                let (u, pw) = auth.split_once(':').unwrap_or((auth, ""));
+                return Ok((u, pw, h, p, url));
+            }
+        }
     }
     if s.starts_with('[') {
         let (h, p) = s.rsplit_once(':').ok_or("Не указан порт: нужно ip:порт")?;
-        return Ok(("", "", h, p));
+        return Ok(("", "", h, p, false));
     }
     let v: Vec<&str> = s.split(':').collect();
     let n = v.len();
     if n < 2 { return Err("Не указан порт: нужно ip:порт".into()); }
-    if n == 2 { return Ok(("", "", v[0], v[1])); }
+    if n == 2 { return Ok(("", "", v[0], v[1], false)); }
     // пароль — всё между логином и адресом в конце (может содержать двоеточия)
     let mid = || &s[v[0].len() + 1..s.len() - v[n - 2].len() - v[n - 1].len() - 2];
     let head = (is_host(v[0]) && is_port(v[1])).then_some(());
     let back = (n >= 4 && is_host(v[n - 2]) && is_port(v[n - 1])).then_some(());
     match (head, back) {
         // оба прочтения возможны: адресом считаем то, что похоже на IP; иначе — первое, так чаще у магазинов
-        (Some(()), Some(())) if !is_ipv4(v[0]) && is_ipv4(v[n - 2]) => Ok((v[0], mid(), v[n - 2], v[n - 1])),
+        (Some(()), Some(())) if !is_ipv4(v[0]) && is_ipv4(v[n - 2]) => Ok((v[0], mid(), v[n - 2], v[n - 1], false)),
         // ip:порт:логин:пароль — всё после третьего двоеточия пароль
-        (Some(()), _) => Ok((v[2], if n > 3 { &s[v[0].len() + v[1].len() + v[2].len() + 3..] } else { "" }, v[0], v[1])),
+        (Some(()), _) => Ok((v[2], if n > 3 { &s[v[0].len() + v[1].len() + v[2].len() + 3..] } else { "" }, v[0], v[1], false)),
         // логин:пароль:ip:порт — пароль может содержать двоеточия
-        (None, Some(())) => Ok((v[0], mid(), v[n - 2], v[n - 1])),
+        (None, Some(())) => Ok((v[0], mid(), v[n - 2], v[n - 1], false)),
         _ => Err("Не понял строку прокси: нужно ip:порт, логин:пароль@ip:порт или ip:порт:логин:пароль".into()),
     }
 }
@@ -229,6 +239,12 @@ mod tests {
         assert_eq!(t("proxy.example.com:3128:u:p"), ("proxy.example.com".into(), 3128, "u".into(), "p".into()));
         assert_eq!(t("[2001:db8::1]:1080").1, 1080);
         assert_eq!(t("localhost:3128").0, "localhost");
+        // @ и %XX в пароле магазина — сам пароль (раньше: «нет порта» или адрес «ss:1.2.3.4»)
+        let at = ("1.2.3.4".to_string(), 8000, "user".to_string(), "p@ss%41".to_string());
+        assert_eq!(t("1.2.3.4:8000:user:p@ss%41"), at);
+        assert_eq!(t("user:p@ss%41:1.2.3.4:8000"), at);
+        assert_eq!(t("user:pass@myproxy:3128").0, "myproxy");
+        assert!(Upstream::parse("user:pass@1.2.3.4").is_err());
         // логин:пароль — не прокси (раньше читалось как адрес «admin», порт 1234)
         assert!(Upstream::parse("admin:1234:x").is_err());
         assert!(Upstream::parse("1.2.3.4").is_err());
@@ -236,6 +252,39 @@ mod tests {
         for two in ["u:p@1.2.3.4:80 u:p@5.6.7.8:80", "http://u:p@1.2.3.4:80 http://u:p@5.6.7.8:80", "1.2.3.4:80 5.6.7.8:80"] {
             assert!(Upstream::parse(two).is_err(), "{two}");
             assert!(two.split_whitespace().all(|w| Upstream::parse(w).is_ok()), "{two}");
+        }
+    }
+
+    /// После рукопожатия поток — уже сайт: ни байта его ответа не съедено (SOCKS5 с адресом-именем, HTTP 200).
+    #[tokio::test]
+    async fn handshake_leaves_site_bytes() {
+        use tokio::net::TcpListener;
+        for (proxy, answer) in [
+            // выбран вход по паролю; пароль принят; туннель открыт, адрес привязки — имя «abc», порт 80
+            ("socks5://u:p@127.0.0.1:1", &[&[5u8, 2][..], &[1, 0][..], &[5, 0, 0, 3, 3][..], &b"abc"[..], &[0, 80][..], &b"hello"[..]][..]),
+            ("http://u:p@127.0.0.1:1", &[&b"HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\nhello"[..]][..]),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut up = Upstream::parse(proxy).unwrap();
+            up.port = l.local_addr().unwrap().port();
+            let answer: Vec<u8> = answer.concat();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = [0u8; 512];
+                // ответ целиком сразу: прокси, который не ждёт клиента, — худший случай для «лишнего» чтения
+                let _ = s.read(&mut req).await;
+                s.write_all(&answer).await.unwrap();
+                // держать до конца: закрыть с непрочитанным — Windows шлёт RST и может стереть «hello» у клиента
+                while s.read(&mut req).await.is_ok_and(|n| n > 0) {}
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", up.port)).await.unwrap();
+            handshake(&mut c, &up, "api.anthropic.com", 443).await.unwrap();
+            let mut got = [0u8; 5];
+            // съели байт — «hello» не дочитать никогда: падаем по времени, а не висим
+            tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut got)).await.expect("ответ сайта съеден").unwrap();
+            assert_eq!(&got, b"hello", "{proxy}");
+            drop(c);
+            srv.await.unwrap();
         }
     }
 }
