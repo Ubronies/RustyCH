@@ -61,6 +61,15 @@ flowchart LR
 2. Если Windows SmartScreen предупредит о неизвестном издателе — «Подробнее» → «Выполнить в любом случае»: exe не подписан сертификатом.
 3. Откройте «Обзор» и пройдите четыре шага сверху вниз. Когда все четыре с галочкой — готово.
 
+### macOS
+
+1. Скачайте **[RustyCH-macos.zip](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.zip)** (Intel и Apple Silicon), распакуйте и запустите RustyCH.app.
+   Программа сама переедет в `~/Applications`. Значок — в строке меню.
+2. Приложение не подписано сертификатом Apple: при первом запуске — правый клик → «Открыть» → «Открыть»
+   (или «Системные настройки → Конфиденциальность и безопасность → Всё равно открыть»).
+3. Защита на Mac — фильтр pf и политика Claude Desktop в Managed Preferences, спросит пароль администратора.
+   Gemini через прокси на Mac пока нет.
+
 ### Четыре шага на «Обзоре»
 
 | Шаг | Что делает | Нужно |
@@ -178,6 +187,12 @@ Claude Desktop (одно окно UAC), автозапуск, ярлыки и н
 
 ```powershell
 cargo build --release
+```
+
+Для macOS нужны Rust и Command Line Tools (`xcode-select --install`):
+
+```sh
+sh scripts/build-mac.sh          # dist/RustyCH.app и dist/RustyCH-macos.zip
 ```
 
 Готовый exe — `target\release\rustych.exe`. Тесты — `cargo test`. Тесты с `--ignored` трогают настоящие данные Claude,

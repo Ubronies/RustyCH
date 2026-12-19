@@ -2,34 +2,46 @@
 //! и с VPN, и без. Одна программа в трёх ролях: окно с трэем; `--bridge` — сам мост, отдельный процесс
 //! без окна (живёт, пока окно закрывают и обновляют); `--guard on|off <Claude.exe>` — копия с правами
 //! администратора ставит правила брандмауэра и выходит.
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+// Системные модули: на Windows — src/*.rs, на macOS — src/mac/*.rs с тем же интерфейсом
+// (имя `winsys` осталось историческим: на Mac это launchd, Keychain, папки ~/Library).
 mod bridge;
+#[cfg_attr(target_os = "macos", path = "mac/claude_app.rs")]
 mod claude_app;
+#[cfg_attr(target_os = "macos", path = "mac/clod.rs")]
 mod clod;
 mod config;
 mod core;
+#[cfg_attr(target_os = "macos", path = "mac/envvar.rs")]
 mod envvar;
+#[cfg_attr(target_os = "macos", path = "mac/gemini.rs")]
 mod gemini;
+#[cfg_attr(target_os = "macos", path = "mac/guard.rs")]
 mod guard;
+#[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 mod install;
 mod journal;
 mod leak;
+#[cfg_attr(target_os = "macos", path = "mac/link.rs")]
 mod link;
 mod path;
 mod route_table;
 mod transfer;
 mod traffic;
+#[cfg_attr(target_os = "macos", path = "mac/tray.rs")]
 mod tray;
 mod trayicon;
 mod ui;
 mod update;
 mod upstream;
+#[cfg_attr(target_os = "macos", path = "mac/winsys.rs")]
 mod winsys;
 mod tools {
     pub mod export;
     pub mod wipe;
 }
+
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

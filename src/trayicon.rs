@@ -1,5 +1,6 @@
 //! Значок в трее: логотип (ui/assets/tray.bin, делает make_icons.py) и точка состояния в углу.
 //! Без точки — IP закреплён и прокси отвечает; янтарь — на резерве или через VPN; красный — Claude без сети.
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +46,23 @@ pub fn pixels(state: State, s: i32) -> (Vec<u32>, i32) {
     (px, s)
 }
 
+#[cfg(windows)]
 pub fn render(state: State, s: i32) -> HICON { let (px, s) = pixels(state, s); make_icon(&px, s) }
 
+/// macOS: значок строки меню из тех же пикселей (RGBA без умножения на альфу).
+#[cfg(target_os = "macos")]
+pub fn render(state: State, s: i32) -> tray_icon::Icon {
+    let (px, s) = pixels(state, s);
+    let rgba: Vec<u8> = px.iter().flat_map(|&p| {
+        let a = p >> 24;
+        let un = |c: u32| if a == 0 { 0 } else { ((c * 255 + a / 2) / a).min(255) as u8 };
+        [un(p >> 16 & 0xff), un(p >> 8 & 0xff), un(p & 0xff), a as u8]
+    }).collect();
+    tray_icon::Icon::from_rgba(rgba, s as u32, s as u32).expect("значок")
+}
+
 /// Значок из ARGB-пикселей (прозрачность — альфа-канал, маска пустая). Из RustyRAM.
+#[cfg(windows)]
 fn make_icon(px: &[u32], s: i32) -> HICON {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
@@ -84,6 +99,9 @@ mod tests {
         assert_ne!(bad[23 * 32 + 23], good[23 * 32 + 23], "точка состояния в углу");
         assert_eq!(pixels(State::Good, 30).1, 24, "берём ближайший меньший размер");
         assert_eq!(pixels(State::Good, 8).1, 16);
+        #[cfg(windows)]
         assert!(!render(State::Bad, 16).is_null());
+        #[cfg(target_os = "macos")]
+        let _ = render(State::Bad, 16);
     }
 }

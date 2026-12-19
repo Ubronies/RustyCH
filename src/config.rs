@@ -1,5 +1,6 @@
-//! Настройки на диске: %APPDATA%\RustyCH\settings.json. Строки прокси (в них логин и пароль)
-//! хранятся зашифрованными DPAPI — расшифровать их может только этот пользователь на этом ПК.
+//! Настройки на диске: %APPDATA%\RustyCH\settings.json (macOS — ~/Library/Application Support/RustyCH). Строки прокси
+//! (в них логин и пароль) хранятся зашифрованными DPAPI (macOS — ключом из Keychain) — расшифровать их может только
+//! этот пользователь на этом ПК.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -132,11 +133,15 @@ pub fn save(s: &Settings) -> Result<(), String> {
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::LocalFree;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData};
 
+#[cfg(windows)]
 const PREFIX: &str = "dpapi:";
 
+#[cfg(windows)]
 fn crypt(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
@@ -154,6 +159,7 @@ fn crypt(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
 pub fn seal(plain: &str) -> String {
     match crypt(plain.as_bytes(), true) {
         Some(c) => format!("{PREFIX}{}", B64.encode(c)),
@@ -162,13 +168,85 @@ pub fn seal(plain: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 pub fn unseal(stored: &str) -> Option<String> {
     let Some(b) = stored.strip_prefix(PREFIX) else { return Some(stored.to_string()) };
     String::from_utf8(crypt(&B64.decode(b).ok()?, false)?).ok()
 }
 
+
+// ─── macOS: ключ в Keychain ──────────────────────────────────────
+// Аналог DPAPI: случайный ключ AES-256 лежит в связке ключей пользователя (запись «RustyCH»),
+// строки прокси шифруются им (AES-256-GCM) и хранятся в settings.json как «kc:<base64>».
+// Расшифровать их может только этот пользователь на этом Mac.
+
+#[cfg(target_os = "macos")]
+const PREFIX: &str = "kc:";
+#[cfg(target_os = "macos")]
+const KC_SERVICE: &str = "RustyCH";
+#[cfg(target_os = "macos")]
+const KC_ACCOUNT: &str = "settings-key";
+
+/// В тестах — ключ в памяти: тесты не трогают настоящую связку ключей.
+#[cfg(all(target_os = "macos", test))]
+fn kc_key(_create: bool) -> Option<[u8; 32]> { Some([7; 32]) }
+
+/// Ключ из Keychain; нет — создать (create = true).
+#[cfg(all(target_os = "macos", not(test)))]
+fn kc_key(create: bool) -> Option<[u8; 32]> {
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+    static KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+    let mut k = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = *k { return Some(v); }
+    let got = get_generic_password(KC_SERVICE, KC_ACCOUNT).ok().and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+    let v = match got {
+        Some(v) => v,
+        None if create => {
+            let mut v = [0u8; 32];
+            getrandom::fill(&mut v).ok()?;
+            set_generic_password(KC_SERVICE, KC_ACCOUNT, &v).ok()?;
+            v
+        }
+        None => return None,
+    };
+    *k = Some(v);
+    Some(v)
+}
+
+#[cfg(target_os = "macos")]
+pub fn seal(plain: &str) -> String {
+    use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+    let sealed = (|| {
+        let key = kc_key(true)?;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).ok()?;
+        let ct = Aes256Gcm::new(&key.into()).encrypt(&nonce.into(), plain.as_bytes()).ok()?;
+        Some(format!("{PREFIX}{}", B64.encode([&nonce[..], &ct].concat())))
+    })();
+    // shortcut: Keychain недоступна (запрет в «Связке ключей») — храним как есть, лучше так, чем потерять прокси
+    sealed.unwrap_or_else(|| plain.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn unseal(stored: &str) -> Option<String> {
+    use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+    // строки DPAPI с Windows здесь не открыть — как «битые» (перенос — файлом .rustych)
+    if stored.starts_with("dpapi:") { return None; }
+    let Some(b) = stored.strip_prefix(PREFIX) else { return Some(stored.to_string()) };
+    let raw = B64.decode(b).ok()?;
+    if raw.len() < 12 + 16 { return None; }
+    let (nonce, ct) = raw.split_at(12);
+    let pt = Aes256Gcm::new(&kc_key(false)?.into()).decrypt(nonce.into(), ct).ok()?;
+    String::from_utf8(pt).ok()
+}
+
+/// При удалении программы: убрать ключ из Keychain (на Windows ключи DPAPI убирать не нужно).
+#[cfg(target_os = "macos")]
+pub fn forget_secrets() { let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT); }
+
 /// Прокси из Clod Helper (%APPDATA%\Clod Helper\settings.json): основной, его резервы, потом прочие.
 pub fn clod_helper_proxies() -> Vec<String> {
+    // macOS: ~/Library/Application Support/Clod Helper/settings.json — тот же формат
     let p = crate::winsys::known_folder_roaming_appdata().join("Clod Helper").join("settings.json");
     let Some(v) = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
         return Vec::new();

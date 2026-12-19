@@ -2,7 +2,9 @@
 //! Соединение на 127.0.0.1 к портам моста — через мост, наружу — мимо. Не в счёт: другие локальные
 //! порты, своя сеть и публичные DNS-серверы (Chromium ходит к ним сам: это поиск адресов, а не трафик
 //! сервиса). UDP таблица не видит — его у Claude Desktop закрывает правило защиты.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(windows)]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct App {
@@ -60,8 +62,8 @@ pub fn snapshot(bridge: u16) -> Snapshot {
     let (mut gemini, mut agy) = (Vec::new(), Vec::new());
     for (pid, p) in crate::tools::wipe::process_list().processes() {
         if p.name().eq_ignore_ascii_case("Gemini.exe") { gemini.push(pid.as_u32()); }
-        // Antigravity.exe и его language_server — по папке установки
-        else if p.exe().is_some_and(|e| e.to_string_lossy().to_lowercase().contains(r"\antigravity\")) { agy.push(pid.as_u32()); }
+        // Antigravity и его language_server — по папке установки (Windows …\Antigravity\, macOS Antigravity.app/)
+        else if p.exe().is_some_and(|e| { let e = e.to_string_lossy().to_lowercase(); e.contains(r"\antigravity\") || e.contains("/antigravity.app/") }) { agy.push(pid.as_u32()); }
     }
     let conns = established();
     Snapshot {
@@ -72,7 +74,28 @@ pub fn snapshot(bridge: u16) -> Snapshot {
     }
 }
 
+/// macOS: установленные TCP-соединения своих процессов из `lsof -F pn` (строки «p<pid>» и «n<локальный>-><удалённый>»).
+#[cfg(target_os = "macos")]
+fn established() -> Vec<(u32, SocketAddr)> {
+    let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"]).output() else { return Vec::new() };
+    parse_lsof(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_lsof(text: &str) -> Vec<(u32, SocketAddr)> {
+    let mut pid = 0u32;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') { pid = p.parse().unwrap_or(0); continue; }
+        let Some((_, remote)) = line.strip_prefix('n').and_then(|n| n.split_once("->")) else { continue };
+        // IPv6 — в квадратных скобках, как и нужно SocketAddr
+        if let Ok(a) = remote.parse::<SocketAddr>() { out.push((pid, a)); }
+    }
+    out
+}
+
 /// Установленные TCP-соединения: (PID, удалённый адрес).
+#[cfg(windows)]
 fn established() -> Vec<(u32, SocketAddr)> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_CONNECTIONS,
@@ -128,5 +151,12 @@ mod tests {
         // считаем только свои процессы
         let conns = [(1, a("127.0.0.1:1489")), (1, a("160.79.104.10:443")), (2, a("203.0.113.5:443")), (1, a("192.168.0.1:80"))];
         assert_eq!(tally(&[1, 3], &conns, 1488), App { procs: 2, via: 1, direct: vec![a("160.79.104.10:443")] });
+    }
+
+    #[test]
+    fn lsof_lines() {
+        let t = "p501\nf12\nn127.0.0.1:50123->127.0.0.1:1489\nn[2a00::1]:51000->[2607:6bc0::10]:443\np77\nn10.0.0.2:1->160.79.104.10:443\nnjunk\n";
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(parse_lsof(t), vec![(501, a("127.0.0.1:1489")), (501, a("[2607:6bc0::10]:443")), (77, a("160.79.104.10:443"))]);
     }
 }

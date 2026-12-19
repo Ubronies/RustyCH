@@ -90,6 +90,7 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
+    #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -142,6 +143,10 @@ pub(crate) fn utc_offset() -> i64 {
             return v;
         }
     }
+    // macOS: смещение от UTC из localtime_r (в минутах → секунды)
+    #[cfg(target_os = "macos")]
+    let v = crate::winsys::local_utc_offset().unwrap_or(0) as i64 * 60;
+    #[cfg(windows)]
     let v = (|| {
         {
             use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
@@ -170,6 +175,7 @@ fn local_secs(t: SystemTime) -> u64 {
 }
 
 /// (год, месяц, день) → дни от 1970-01-01 (Хиннант, «days_from_civil»).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -469,6 +475,7 @@ pub(crate) mod tests {
     /// Файл, который держит другая программа, не теряется молча: он в счётчике
     /// пропущенных (по нему очистка отказывается удалять чаты) и в README.
     #[test]
+    #[cfg(windows)]
     fn locked_file_is_counted_as_skipped() {
         use std::os::windows::fs::OpenOptionsExt;
         let _serial = serial();

@@ -46,10 +46,12 @@ export global Theme {
 
     // type (Segoe UI Variable, the Windows 11 font) and icons (Segoe Fluent Icons);
     // Windows 10 has neither: Segoe UI and Segoe MDL2 Assets (same codepoints for every glyph we use)
+    // macOS: системный шрифт (пустое имя — шрифт системы по умолчанию) и «RustyCH Icons» из Fluent UI System Icons
     in property <bool> win10;
-    out property <string> font: win10 ? "Segoe UI" : "Segoe UI Variable Text";
-    out property <string> display-font: win10 ? "Segoe UI" : "Segoe UI Variable Display";
-    out property <string> icons: win10 ? "Segoe MDL2 Assets" : "Segoe Fluent Icons";
+    in property <bool> mac;
+    out property <string> font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Text";
+    out property <string> display-font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Display";
+    out property <string> icons: mac ? "RustyCH Icons" : win10 ? "Segoe MDL2 Assets" : "Segoe Fluent Icons";
     out property <length> title: 28px;
     out property <length> display: 20px; // app name, dialog titles
     out property <length> body-strong: 14px;

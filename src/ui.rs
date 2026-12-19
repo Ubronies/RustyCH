@@ -144,6 +144,7 @@ fn open() {
 fn apply_theme(w: &MainWindow) {
     let t = w.global::<Theme>();
     t.set_win10(winsys::is_win10());
+    t.set_mac(cfg!(target_os = "macos"));
     let dark = config::load().dark;
     t.set_dark(dark.unwrap_or_else(winsys::system_dark));
     w.global::<App>().set_theme(match dark { None => 0, Some(false) => 1, Some(true) => 2 });
@@ -238,9 +239,22 @@ fn flag(code: Option<&str>) -> slint::Image {
     Default::default()
 }
 
-/// Шаг «Запуск с Windows»: готово ли на деле и что сказать.
+/// Окно на macOS: свои слова там, где Windows-версия говорит о Планировщике, реестре и «Параметрах».
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Шаг «Запуск с Windows» (на Mac — «при входе»): готово ли на деле и что сказать.
 fn autostart_note(on: bool, real: Option<winsys::Auto>) -> (bool, &'static str) {
     use winsys::Task;
+    if MAC && on && let Some(r) = real {
+        return match (r.task, r.run) {
+            (_, false) => (false, "Агент значка пропал или указывает на другую копию — включите заново"),
+            (Task::Missing, _) => (false, "Агент launchd для моста не создался — выключите и включите автозапуск здесь"),
+            (Task::Disabled, _) => (false, "Агент моста отключили в «Объектах входа» (Системные настройки) — включите его там"),
+            (Task::Stale, _) => (false, "Агент моста указывает на другую копию RustyCH — выключите и включите автозапуск здесь"),
+            (Task::Ok, _) if r.watching => (true, "Мост стартует сразу при входе в Mac, раньше Claude, и launchd поднимает его, если упадёт; значок в строке меню — следом"),
+            (Task::Ok, _) => (true, "Мост стартует сразу при входе в Mac; сторож, который поднимает упавший мост, сейчас не запущен — заработает после входа"),
+        };
+    }
     let Some(r) = real.filter(|_| on) else {
         return if on { (false, "Проверяю…") } else { (false, "Выключен: после перезагрузки мост не поднимется, и Claude останется без сети, пока не откроете RustyCH") };
     };
@@ -262,7 +276,8 @@ fn ip_warnings(g: &crate::core::Geo, local: Option<i32>) -> String {
     };
     let mut out = Vec::new();
     if let (Some(ip), Some(me)) = (g.tz, local) && ip != me {
-        out.push(format!("Часовой пояс Windows {}, а у IP {}: сайты сверяют их и могут счесть вход подозрительным. Поменять: Параметры → Время и язык.", utc(me), utc(ip)));
+        let (os, fix) = if MAC { ("Mac", "Системные настройки → Основные → Дата и время") } else { ("Windows", "Параметры → Время и язык") };
+        out.push(format!("Часовой пояс {os} {}, а у IP {}: сайты сверяют их и могут счесть вход подозрительным. Поменять: {fix}.", utc(me), utc(ip)));
     }
     if g.is_proxy { out.push("ip2location числит этот IP прокси: часть сайтов такие адреса режет.".into()); }
     out.join("\n")
@@ -386,7 +401,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_desktop_note(match (&g.desktop, g.on) {
         (guard::Policy::Foreign(u), _) => format!("Claude Desktop настроен на другой прокси ({u}). RustyCH эту настройку не трогает."),
         (_, true) if !g.stale => format!("Claude Desktop ходит через мост на 127.0.0.1:{dport}, весь его трафик — через прокси."),
-        _ => format!("Claude Desktop пойдёт через мост на 127.0.0.1:{dport}: политика Claude в реестре, как у Clod Helper."),
+        _ => format!("Claude Desktop пойдёт через мост на 127.0.0.1:{dport}: политика Claude {}, как у Clod Helper.", if MAC { "в Managed Preferences" } else { "в реестре" }),
     }.into());
     a.set_desktop_foreign(matches!(g.desktop, guard::Policy::Foreign(_)));
     a.set_env_on(env_on);
@@ -729,7 +744,10 @@ fn tools(f: impl FnOnce(&mut ToolsInfo)) {
 
 fn explorer(p: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&p);
+    #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    winsys::open(&p.to_string_lossy());
 }
 
 /// Правка списка прокси в той же записи, что и чтение: файл не прочитался — правки нет (None),
@@ -946,7 +964,13 @@ fn wire(w: &MainWindow) {
     });
     a.on_open_downloads(|| explorer(winsys::known_folder_downloads()));
     a.on_open_data(|| explorer(config::dir()));
-    a.on_open_repo(|| { let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn(); });
+    a.on_open_repo(|| {
+        let url = format!("https://github.com/{}", update::REPO);
+        #[cfg(windows)]
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        #[cfg(target_os = "macos")]
+        winsys::open(&url);
+    });
     a.on_set_port(|text| {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {
@@ -1079,7 +1103,7 @@ mod tests {
         let mut g = crate::core::Geo { code: "IL".into(), name: "Израиль".into(), tz: Some(120), net: None, is_proxy: false };
         assert_eq!(ip_warnings(&g, Some(120)), "");
         assert_eq!(ip_warnings(&g, None), "");
-        assert!(ip_warnings(&g, Some(180)).contains("Windows UTC+3, а у IP UTC+2"));
+        assert!(ip_warnings(&g, Some(180)).contains(if MAC { "Mac UTC+3, а у IP UTC+2" } else { "Windows UTC+3, а у IP UTC+2" }));
         g.tz = Some(-210);
         assert!(ip_warnings(&g, Some(0)).contains("UTC−3:30"));
         g.is_proxy = true;

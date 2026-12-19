@@ -1,9 +1,11 @@
 //! Перенос настроек на другой ПК: файл под паролем. В настройках прокси зашифрованы DPAPI —
 //! на чужом ПК их не открыть, поэтому в файл они идут открытыми, но внутри шифра от пароля:
-//! PBKDF2-SHA256 (600 000 кругов) → ключ AES-256-GCM. Всё — штатный CNG Windows, без своих шифров.
+//! PBKDF2-SHA256 (600 000 кругов) → ключ AES-256-GCM. Windows — штатный CNG; macOS — крейты RustCrypto (aes-gcm, pbkdf2).
+//! Формат файла один: файл с Windows открывается на Mac и наоборот.
 use crate::config::{Mode, Settings};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
 const HEAD: &str = "RUSTYCH-SETTINGS 1";
@@ -57,13 +59,16 @@ pub fn open(text: &str, password: &str) -> Result<Pack, String> {
     serde_json::from_slice(&plain).map_err(|_| "Файл от другой версии RustyCH".into())
 }
 
+#[cfg(windows)]
 fn ok(st: i32, what: &str) -> Result<(), String> { if st >= 0 { Ok(()) } else { Err(format!("{what}: ошибка 0x{st:08X}")) } }
 
+#[cfg(windows)]
 fn random(buf: &mut [u8]) -> Result<(), String> {
     // SAFETY: буфер с длиной
     ok(unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }, "Случайные числа")
 }
 
+#[cfg(windows)]
 fn derive(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
     let mut key = [0u8; 32];
     let mut alg = std::ptr::null_mut();
@@ -78,6 +83,7 @@ fn derive(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
 }
 
 /// AES-256-GCM. tag = None — шифровать (вернёт тег), Some — расшифровать и сверить тег.
+#[cfg(windows)]
 fn gcm(key: &[u8; 32], nonce: &[u8], data: &[u8], tag: Option<[u8; 16]>) -> Result<(Vec<u8>, [u8; 16]), String> {
     let decrypt = tag.is_some();
     let mut tag = tag.unwrap_or_default();
@@ -114,7 +120,52 @@ fn gcm(key: &[u8; 32], nonce: &[u8], data: &[u8], tag: Option<[u8; 16]>) -> Resu
     Ok((out, tag))
 }
 
+#[cfg(target_os = "macos")]
+fn random(buf: &mut [u8]) -> Result<(), String> { getrandom::fill(buf).map_err(|e| format!("Случайные числа: {e}")) }
+
+#[cfg(target_os = "macos")]
+fn derive(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt, ITER as u32, &mut key);
+    Ok(key)
+}
+
+/// AES-256-GCM, как у Windows-версии: tag = None — шифровать (вернёт тег), Some — расшифровать и сверить.
+#[cfg(target_os = "macos")]
+fn gcm(key: &[u8; 32], nonce: &[u8], data: &[u8], tag: Option<[u8; 16]>) -> Result<(Vec<u8>, [u8; 16]), String> {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit};
+    if nonce.len() != 12 { return Err("nonce".into()); }
+    let c = Aes256Gcm::new(key.into());
+    let mut buf = data.to_vec();
+    match tag {
+        None => {
+            let t = c.encrypt_in_place_detached(nonce.into(), b"", &mut buf).map_err(|_| "Шифрование".to_string())?;
+            Ok((buf, t.into()))
+        }
+        Some(t) => {
+            c.decrypt_in_place_detached(nonce.into(), b"", &mut buf, &t.into()).map_err(|_| "Расшифровка".to_string())?;
+            Ok((buf, t))
+        }
+    }
+}
+
+/// macOS: окно Finder «Сохранить» или «Открыть» (AppleScript). None — отменили.
+#[cfg(target_os = "macos")]
+pub fn pick(save: bool) -> Option<std::path::PathBuf> {
+    let script = if save {
+        format!("POSIX path of (choose file name with prompt \"Сохранить настройки RustyCH\" default name \"RustyCH-настройки.{EXT}\")")
+    } else {
+        "POSIX path of (choose file with prompt \"Файл настроек RustyCH\")".to_string()
+    };
+    let out = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output().ok()?;
+    if !out.status.success() { return None; }
+    let mut p = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if save && p.extension().is_none_or(|e| e != EXT) { p.set_extension(EXT); }
+    Some(p)
+}
+
 /// Окно Windows «Сохранить» или «Открыть». None — отменили.
+#[cfg(windows)]
 pub fn pick(save: bool) -> Option<std::path::PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let filter: Vec<u16> = format!("Настройки RustyCH (*.{EXT})\0*.{EXT}\0\0").encode_utf16().collect();
