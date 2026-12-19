@@ -3,8 +3,11 @@
 //! - службы launchd `/Library/LaunchDaemons/ru.iimperium.clodhelper.*` (защита pf, политика Desktop) — с правами администратора;
 //! - якорь pf `com.apple/250.ClodHelper` и его папку `/Library/Application Support/ClodHelper` — с правами администратора;
 //! - политику Claude Desktop на его мост — переводим на наш (без политики Desktop пошёл бы напрямую);
-//! - HTTPS_PROXY на его мост (launchctl и блок в ~/.zshrc) — переключаем на RustyCH;
-//! - его папку настроек (там пароли прокси) — только когда прокси уже есть в RustyCH.
+//! - HTTPS_PROXY на его мост (launchctl и блок в ~/.zshenv, у старых версий — в ~/.zshrc) — переключаем на RustyCH;
+//! - его папки настроек (там пароли прокси) — только когда прокси уже есть в RustyCH;
+//! - саму программу Clod Helper.app — в Корзину: она запускается при входе (SMAppService, агент
+//!   `ru.iimperium.clodhelper.autostart` внутри бандла) и сама ставит свой мост обратно. Агент из бандла в Корзине
+//!   убираем, чтобы macOS не запускала программу и оттуда.
 use crate::winsys::{self, launchctl};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,7 +63,11 @@ fn pids() -> Vec<u32> {
 }
 
 fn env_is_clod() -> bool { crate::envvar::get("HTTPS_PROXY").is_some_and(|v| points_to_clod(&v)) }
-fn zsh_has_block() -> bool { std::fs::read_to_string(winsys::home().join(".zshrc")).is_ok_and(|t| t.contains(ZSH_BEGIN)) }
+/// Его блок переменных: ~/.zshenv (так пишет Clod Helper), у первых версий — ~/.zshrc.
+fn zsh_files() -> [PathBuf; 2] { [winsys::home().join(".zshenv"), winsys::home().join(".zshrc")] }
+fn zsh_has_block() -> bool { zsh_files().iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains(ZSH_BEGIN))) }
+/// Автозапуск окна Clod Helper (SMAppService): метка задачи в launchd.
+const AUTOSTART: &str = "ru.iimperium.clodhelper.autostart";
 fn desktop_is_clod() -> bool { matches!(crate::guard::policy(), crate::guard::Policy::Local(u) if points_to_clod(&u)) }
 /// Папки с настройками Clod Helper удаляем, только когда прокси уже есть в RustyCH: иначе их не импортировать.
 fn dirs_ok() -> bool { !crate::config::load().upstreams().is_empty() }
@@ -81,6 +88,7 @@ pub fn scan() -> Found {
     if desktop_is_clod() { add(true, "Claude Desktop смотрит в мост Clod Helper (Managed Preferences)".into()); }
     if env_is_clod() || zsh_has_block() { add(false, "HTTPS_PROXY ведёт в мост Clod Helper: переключу на RustyCH".into()); }
     if dirs_ok() && !data_dirs().is_empty() { add(false, "Папка Clod Helper: настройки, где пароли прокси лежат открытым текстом".into()); }
+    if f.installed { add(false, "Программа Clod Helper.app: запускается при входе и ставит свой мост обратно — уйдёт в Корзину".into()); }
     f.running = running;
     f
 }
@@ -97,16 +105,19 @@ pub fn clean(port: u16) -> Result<Found, String> {
             Some(c) => return Err(format!("Часть с правами администратора не сработала (код {c}), остальное не трогал")),
         }
     }
+    // сначала агенты: мост Clod Helper — агент с KeepAlive, launchd поднял бы его сразу после остановки
+    let dom = winsys::gui_domain();
+    for p in user_agents() {
+        if let Some(label) = p.file_stem() { let _ = launchctl(&["bootout", &format!("{dom}/{}", label.to_string_lossy())]); }
+        let _ = std::fs::remove_file(&p);
+    }
+    let _ = launchctl(&["bootout", &format!("{dom}/{AUTOSTART}")]);
     // окно и мост Clod Helper
     for pid in pids() {
         // SAFETY: pid — процесс Clod Helper этого пользователя
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     }
-    for p in user_agents() {
-        if let Some(label) = p.file_stem() { let _ = launchctl(&["bootout", &format!("{}/{}", winsys::gui_domain(), label.to_string_lossy())]); }
-        let _ = std::fs::remove_file(&p);
-    }
-    let rc = winsys::home().join(".zshrc");
+    for rc in zsh_files() {
     if let Ok(t) = std::fs::read_to_string(&rc) && t.contains(ZSH_BEGIN) {
         let mut out = String::new();
         let mut inside = false;
@@ -118,13 +129,17 @@ pub fn clean(port: u16) -> Result<Found, String> {
         }
         let _ = std::fs::write(&rc, out);
     }
+    }
     if env_is_clod() {
         // NO_PROXY и NODE_USE_ENV_PROXY Clod Helper ставил вместе с прокси — его NO_PROXY не наш, убираем
         for k in ["NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"] { let _ = launchctl(&["unsetenv", k]); }
         crate::envvar::set(true, port)?;
     }
     if dirs_ok() { for d in data_dirs() { let _ = std::fs::remove_dir_all(d); } }
-    Ok(scan())
+    // программа — последней: при ошибке всё остальное уже убрано
+    let gone = uninstall_program();
+    let after = scan();
+    gone.map(|()| after)
 }
 
 fn run(cmd: &str, args: &[&str]) -> bool { Command::new(cmd).args(args).output().is_ok_and(|o| o.status.success()) }
@@ -154,9 +169,24 @@ pub fn clean_elevated(port: Option<u16>) -> i32 {
 /// Убрать саму программу Clod Helper: бандл — в Корзину (вернуть можно).
 pub fn uninstall_program() -> Result<(), String> {
     let trash = winsys::home().join(".Trash");
+    let _ = std::fs::create_dir_all(&trash);
+    let _ = launchctl(&["bootout", &format!("{}/{AUTOSTART}", winsys::gui_domain())]);
+    for pid in pids() {
+        // SAFETY: pid — процесс Clod Helper этого пользователя
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
     for app in apps() {
         let to = trash.join(format!("Clod Helper {}.app", crate::core::unix_now()));
-        std::fs::rename(&app, &to).map_err(|e| format!("{}: {e}", app.display()))?;
+        if std::fs::rename(&app, &to).is_err() {
+            // бандл ставил администратор — переносим с паролем
+            let cmd = format!("/bin/mv {} {} && /usr/sbin/chown -R {} {}", winsys::sh_quote(&app.to_string_lossy()),
+                winsys::sh_quote(&to.to_string_lossy()), unsafe { libc::getuid() }, winsys::sh_quote(&to.to_string_lossy()));
+            if winsys::run_elevated_shell(&cmd, "RustyCH убирает Clod Helper в Корзину.") != Some(0) {
+                return Err(format!("Clod Helper.app не убрался в Корзину ({}): перетащите его туда сами", app.display()));
+            }
+        }
+        // агент автозапуска внутри бандла: без него macOS не запустит программу и из Корзины
+        let _ = std::fs::remove_dir_all(to.join("Contents").join("Library").join("LaunchAgents"));
     }
     Ok(())
 }

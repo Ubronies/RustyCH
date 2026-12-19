@@ -194,7 +194,7 @@ fn kc_key(_create: bool) -> Option<[u8; 32]> { Some([7; 32]) }
 /// Ключ из Keychain; нет — создать (create = true).
 #[cfg(all(target_os = "macos", not(test)))]
 fn kc_key(create: bool) -> Option<[u8; 32]> {
-    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use security_framework::passwords::get_generic_password;
     static KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
     let mut k = KEY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = *k { return Some(v); }
@@ -204,13 +204,31 @@ fn kc_key(create: bool) -> Option<[u8; 32]> {
         None if create => {
             let mut v = [0u8; 32];
             getrandom::fill(&mut v).ok()?;
-            set_generic_password(KC_SERVICE, KC_ACCOUNT, &v).ok()?;
-            v
+            kc_create(&v)?;
+            // прочесть обратно: ключ точно лёг тот, которым будем шифровать
+            let back = get_generic_password(KC_SERVICE, KC_ACCOUNT).ok()?;
+            (back.as_slice() == v).then_some(v)?
         }
         None => return None,
     };
     *k = Some(v);
     Some(v)
+}
+
+/// Записать ключ доступным всем программам этого пользователя (`-A`), без вопросов. С обычным доступом
+/// «только создавшей программе» macOS после каждого обновления (новая подпись) спрашивала бы пароль входа,
+/// а откажи в нём — мост не прочёл бы прокси, и Claude остался бы без сети. Ключ — через stdin `security -i`,
+/// не в аргументах: их видят все процессы. Байты ключа — hex (`-X`).
+#[cfg(all(target_os = "macos", not(test)))]
+fn kc_create(key: &[u8; 32]) -> Option<()> {
+    use std::io::Write;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut child = std::process::Command::new("/usr/bin/security").arg("-i")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .spawn().ok()?;
+    let cmd = format!("add-generic-password -U -A -s {KC_SERVICE} -a {KC_ACCOUNT} -l RustyCH -X {hex}\n");
+    child.stdin.take()?.write_all(cmd.as_bytes()).ok()?;
+    child.wait().ok()?.success().then_some(())
 }
 
 #[cfg(target_os = "macos")]

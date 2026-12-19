@@ -1,7 +1,8 @@
 //! macOS: Claude Code через мост — HTTPS_PROXY и HTTP_PROXY пользователя. Как в Clod Helper (env_proxy.rs, MIT):
 //! - `launchctl setenv` — их видят программы, запущенные после (Терминал, VS Code, Claude Desktop);
-//! - агент launchd повторяет это при каждом входе (setenv не переживает перезагрузку);
-//! - блок в ~/.zshrc — для терминалов, открытых по ssh или из уже запущенного Терминала.
+//! - агент launchd повторяет это при каждом входе (setenv не переживает перезагрузку): он запускает
+//!   `RustyCH --apply-env K=V …`, а не голый launchctl — в «Объектах входа» виден RustyCH, а не «launchctl»;
+//! - блок в ~/.zshenv — для новых вкладок уже открытого Терминала, ssh и скриптов (zshenv читают все zsh).
 //!
 //! NO_PROXY не трогаем — он у владельца свой. Имена — в обоих регистрах: curl читает только `http_proxy`.
 use std::path::PathBuf;
@@ -30,7 +31,25 @@ pub fn ours(port: u16) -> bool {
 
 fn names() -> impl Iterator<Item = String> { VARS.iter().flat_map(|v| [v.to_string(), v.to_lowercase()]) }
 
+/// ~/.zshenv — его читает любой zsh (и не интерактивный, например из скриптов и IDE).
+fn zshenv() -> PathBuf { winsys::home().join(".zshenv") }
+/// Где блок мог остаться от первых сборок для Mac.
 fn zshrc() -> PathBuf { winsys::home().join(".zshrc") }
+
+/// Аргумент агента переменных.
+pub const APPLY_ENV: &str = "--apply-env";
+
+/// `RustyCH --apply-env K=V …` (агент при входе): выставить переменные и выйти. Только наши имена —
+/// агент не превращается в «setenv чего угодно».
+pub fn apply_env(pairs: &[String]) -> i32 {
+    let mut code = 0;
+    for pair in pairs {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        if !names().any(|n| n == k) || !v.starts_with("http://127.0.0.1:") { continue; }
+        if !launchctl(&["setenv", k, v]).0 { code = 1; }
+    }
+    code
+}
 
 /// Текст ~/.zshrc без нашего блока; с `add` — с блоком в конце.
 fn with_block(text: &str, add: Option<&str>) -> String {
@@ -60,20 +79,23 @@ pub fn set(on: bool, port: u16) -> Result<(), String> {
         if !ok { return Err(format!("Не удалось записать {n}: {}", out.trim())); }
     }
     if on {
-        let mut args = vec!["/bin/launchctl".to_string(), "setenv".into()];
-        // одна команда setenv принимает несколько пар
-        for n in names() { args.push(n); args.push(u.clone()); }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut args = vec![exe.display().to_string(), APPLY_ENV.into()];
+        for n in names() { args.push(format!("{n}={u}")); }
         let p = winsys::home().join("Library").join("LaunchAgents").join(format!("{AGENT}.plist"));
         std::fs::create_dir_all(p.parent().unwrap_or(&winsys::home())).map_err(|e| e.to_string())?;
         std::fs::write(&p, winsys::agent_plist(AGENT, &args, false)).map_err(|e| format!("Агент переменных не записался: {e}"))?;
     } else {
         winsys::remove_agent(AGENT, true);
     }
+    // блок первых сборок в ~/.zshrc — убрать (с ним новый блок в zshenv перекрывался бы старым портом)
     let rc = zshrc();
-    let old = std::fs::read_to_string(&rc).unwrap_or_default();
+    if let Ok(old) = std::fs::read_to_string(&rc) && old.contains(BEGIN) { let _ = std::fs::write(&rc, with_block(&old, None)); }
+    let env = zshenv();
+    let old = std::fs::read_to_string(&env).unwrap_or_default();
     let new = with_block(&old, on.then_some(u.as_str()));
     if new != old {
-        std::fs::write(&rc, new).map_err(|e| format!("~/.zshrc не записался: {e}"))?;
+        std::fs::write(&env, new).map_err(|e| format!("~/.zshenv не записался: {e}"))?;
     }
     Ok(())
 }
@@ -91,5 +113,11 @@ mod tests {
         let moved = with_block(&on, Some("http://127.0.0.1:2000"));
         assert!(!moved.contains("1488") && moved.matches(BEGIN).count() == 1);
         assert_eq!(with_block(&on, None).trim_end(), mine.trim_end());
+    }
+
+    #[test]
+    fn login_agent_sets_only_our_proxy_vars() {
+        // чужие имена и адреса не на этом компьютере агент не ставит (проверка до launchctl)
+        assert_eq!(apply_env(&["PATH=/tmp".into(), "HTTPS_PROXY=http://evil:1".into(), "junk".into()]), 0);
     }
 }

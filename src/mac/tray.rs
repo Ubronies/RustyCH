@@ -1,6 +1,9 @@
 //! macOS: значок в строке меню, меню, уведомления и одна копия окна на пользователя.
 //! Значок и меню — крейт tray-icon (NSStatusItem). Вторая копия и `--uninstall` говорят с первой через
 //! unix-сокет `window.sock` в папке настроек: «show» — показать окно, «quit» — выйти.
+//! Повторное открытие уже запущенной программы (двойной щелчок по RustyCH.app, Spotlight, Launchpad) macOS
+//! шлёт событием «reopen», а не новым процессом — на него тоже показываем окно: значок в строке меню
+//! macOS прячет, когда значков больше, чем помещается.
 use std::cell::RefCell;
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -37,8 +40,10 @@ fn tell(msg: &str) -> bool {
 pub fn single() -> bool {
     let _ = std::fs::create_dir_all(crate::config::dir());
     let Ok(f) = File::options().create(true).truncate(false).write(true).open(crate::config::dir().join(LOCK)) else { return true };
-    // SAFETY: живой дескриптор; файл держим до конца процесса
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    // SAFETY: живой дескриптор; файл держим до конца процесса. Несколько попыток: другая копия могла на миг
+    // взять блокировку на чтение, проверяя, живо ли окно
+    let try_lock = || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !(0..5).any(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(30)); } try_lock() }) {
         tell("show");
         return false;
     }
@@ -99,7 +104,45 @@ pub fn install(on_cmd: impl Fn(TrayCmd) + 'static) {
     slint::Timer::single_shot(Duration::ZERO, create);
 }
 
+objc2::define_class!(
+    // SAFETY: NSObject без своих полей; метод вызывает AppKit в главном потоке
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "RustyCHReopenHandler"]
+    struct Reopen;
+
+    impl Reopen {
+        #[unsafe(method(handleReopen:withReply:))]
+        fn handle_reopen(&self, _event: &objc2_foundation::NSAppleEventDescriptor, _reply: &objc2_foundation::NSAppleEventDescriptor) {
+            send(TrayCmd::Open);
+        }
+    }
+);
+
+/// Событие «reopen» ('aevt'/'rapp') → показать окно. Ставим, когда цикл событий уже идёт: иначе AppKit
+/// при запуске поставил бы поверх свой обработчик.
+fn handle_reopen() {
+    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: init у NSObject; обработчик живёт до конца процесса (forget)
+    let h: Retained<Reopen> = unsafe { msg_send![Reopen::alloc(mtm), init] };
+    let mgr = objc2_foundation::NSAppleEventManager::sharedAppleEventManager();
+    const AEVT: u32 = u32::from_be_bytes(*b"aevt");
+    const RAPP: u32 = u32::from_be_bytes(*b"rapp");
+    // SAFETY: селектор есть у класса выше, сигнатура (событие, ответ)
+    let _: () = unsafe { msg_send![&*mgr, setEventHandler: &*h, andSelector: sel!(handleReopen:withReply:), forEventClass: AEVT, andEventID: RAPP] };
+    std::mem::forget(h);
+}
+
+/// Вывести окно программы на передний план: у программы без значка в Dock (LSUIElement) само оно не выходит.
+pub fn activate() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    #[allow(deprecated)] // activate() — только с macOS 14, а мы поддерживаем с 11
+    objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+}
+
 fn create() {
+    handle_reopen();
     let menu = Menu::new();
     for &(id, text, _) in MENU {
         let _ = if id.is_empty() { menu.append(&PredefinedMenuItem::separator()) } else { menu.append(&MenuItem::with_id(id, text, true, None)) };

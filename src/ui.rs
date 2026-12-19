@@ -139,6 +139,8 @@ fn open() {
     fill(&w);
     let _ = w.show();
     w.window().set_minimized(false);
+    #[cfg(target_os = "macos")]
+    tray::activate();
 }
 
 fn apply_theme(w: &MainWindow) {

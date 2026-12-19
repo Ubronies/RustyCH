@@ -43,8 +43,11 @@ pub fn bridge_exe() -> PathBuf { crate::config::dir().join("bridge").join(BRIDGE
 /// Взять блокировку навсегда (до конца процесса). false — её держит другой процесс.
 fn claim_lock(name: &str) -> bool {
     let Ok(f) = File::options().create(true).truncate(false).write(true).open(private_dir().join(name)) else { return false };
+    // окно проверяет «жив ли мост», на миг беря ту же блокировку на чтение: несколько попыток, чтобы
+    // не принять эту проверку за второй мост
     // SAFETY: живой дескриптор
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return false; }
+    let try_lock = || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !(0..10).any(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(30)); } try_lock() }) { return false; }
     // pid — чтобы окно могло найти и остановить зависший мост
     let _ = f.set_len(0);
     let _ = std::io::Write::write_all(&mut &f, std::process::id().to_string().as_bytes());
@@ -73,10 +76,8 @@ pub fn claim() -> bool { claim_lock(BRIDGE_LOCK) }
 /// Сторож (`RustyCH --supervise`, его запускает агент launchd при входе): поднимает мост сразу
 /// и снова, если тот упал, — даже когда окна нет. Сам сторож держит launchd (KeepAlive).
 pub fn supervise() {
-    if !claim_lock(SUPERVISOR_LOCK) {
-        // другой сторож уже есть: не выходить сразу, иначе launchd будет перезапускать нас каждые 5 с
-        loop { std::thread::sleep(Duration::from_secs(3600)); }
-    }
+    // другой сторож уже есть: не выходить (launchd перезапускал бы нас каждые 5 с), а ждать, пока он уйдёт
+    while !claim_lock(SUPERVISOR_LOCK) { std::thread::sleep(Duration::from_secs(30)); }
     let mut miss = 2u8; // первый круг — сразу
     loop {
         if running() { miss = 0; } else {

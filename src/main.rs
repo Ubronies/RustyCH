@@ -56,6 +56,10 @@ fn main() {
         Some("--bridge") => return bridge_main(),
         Some(winsys::SUPERVISE) => return link::supervise(),
         Some(install::UNINSTALL_ARG) => return install::uninstall(),
+        #[cfg(target_os = "macos")]
+        Some(winsys::LOGIN_ITEM) => return winsys::login_item(),
+        #[cfg(target_os = "macos")]
+        Some(envvar::APPLY_ENV) => std::process::exit(envvar::apply_env(&args[1..])),
         _ => {}
     }
     let after = args.iter().any(|a| a == "--after");

@@ -3,7 +3,9 @@
 //!
 //! Автозапуск — два агента launchd в ~/Library/LaunchAgents (аналог задачи Планировщика и ключа Run):
 //! - `…supervise`: сторож моста (`RustyCH --supervise`) сразу при входе, KeepAlive — launchd поднимет и его;
-//! - `…tray`: окно в строке меню (`RustyCH --tray`) при входе.
+//! - `…tray`: окно в строке меню при входе. Агент запускает `RustyCH --login-item`, а тот просит LaunchServices
+//!   открыть приложение (`open -g -j … --args --tray`) и сразу выходит — как в Clod Helper. Иначе окно жило бы
+//!   внутри задачи launchd, и выключение автозапуска (bootout) закрыло бы само окно.
 //! Права администратора — `osascript … with administrator privileges` (одно окно с паролем, как UAC).
 use std::io;
 use std::path::{Path, PathBuf};
@@ -117,14 +119,34 @@ fn me() -> io::Result<PathBuf> { std::env::current_exe() }
 pub fn set_autostart(on: bool) -> io::Result<()> {
     if !on {
         remove_agent(LABEL_SUPERVISE, true);
-        remove_agent(LABEL_TRAY, true);
+        // без bootout: задача окна уже завершилась (--login-item только открывает приложение)
+        let _ = std::fs::remove_file(agent_path(LABEL_TRAY));
         return Ok(());
     }
     let exe = me()?.display().to_string();
-    install_agent(LABEL_SUPERVISE, &[exe.clone(), SUPERVISE.into()], true)?;
-    // окно не перезапускаем при загрузке: оно уже открыто (это мы). Файл агента — для следующего входа
+    // сторож: уже работает от этой же копии — не перезапускаем (bootout на каждом старте окна ни к чему)
+    let want = agent_plist(LABEL_SUPERVISE, &[exe.clone(), SUPERVISE.into()], true);
+    let have = std::fs::read_to_string(agent_path(LABEL_SUPERVISE)).ok();
+    if have.as_deref() != Some(want.as_str()) || !crate::link::supervisor_running() {
+        install_agent(LABEL_SUPERVISE, &[exe.clone(), SUPERVISE.into()], true)?;
+    }
+    // окно не запускаем сейчас: оно уже открыто (это мы). Файл агента — для следующего входа
     std::fs::create_dir_all(agents_dir())?;
-    std::fs::write(agent_path(LABEL_TRAY), agent_plist(LABEL_TRAY, &[exe, "--tray".into()], false))
+    std::fs::write(agent_path(LABEL_TRAY), agent_plist(LABEL_TRAY, &[exe, LOGIN_ITEM.into()], false))
+}
+
+/// Аргумент агента окна: открыть приложение в строке меню и выйти.
+pub const LOGIN_ITEM: &str = "--login-item";
+
+/// `RustyCH --login-item` (агент при входе): открыть свой бандл через LaunchServices скрытым и выйти.
+/// Голый файл (из target/) запускаем сам с `--tray`.
+pub fn login_item() {
+    let Ok(exe) = me() else { return };
+    match exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
+        // -g: не на передний план; -j: скрытым
+        Some(app) => { let _ = Command::new("/usr/bin/open").args(["-g", "-j"]).arg(app).args(["--args", "--tray"]).status(); }
+        None => { let _ = Command::new(&exe).arg("--tray").spawn(); }
+    }
 }
 
 /// Погасить сторожа (мост при этом живёт). При следующем входе он запустится снова.
@@ -169,7 +191,7 @@ pub fn autostart_state() -> Auto {
     let tray = std::fs::read_to_string(agent_path(LABEL_TRAY)).ok();
     Auto {
         task: task_state(sup.as_deref(), &exe, disabled(LABEL_SUPERVISE)),
-        run: tray.as_deref().and_then(agent_program).is_some_and(|a| Path::new(&a) == exe),
+        run: tray.as_deref().is_some_and(|t| agent_program(t).is_some_and(|a| Path::new(&a) == exe) && t.contains(LOGIN_ITEM)),
         watching: crate::link::supervisor_running(),
     }
 }

@@ -95,7 +95,8 @@ pub fn take_over() -> bool {
             crate::tray::ask_running_to_quit();
             winsys::stop_supervisor();
             match bundle.ok_or_else(|| "нет бандла".to_string()).and_then(|b| put_bundle(&b)) {
-                Ok(()) => open_app(&installed_app(), &["--after"]),
+                // без --after: это установка, а не обновление (иначе окно сказало бы «обновлён»)
+                Ok(()) => open_app(&installed_app(), &[]),
                 Err(e) => { message(&format!("Не удалось установить RustyCH в «Программы»: {e}\n\nРаботаю отсюда.")); false }
             }
         }
