@@ -77,10 +77,11 @@ pub fn verified() -> Option<bool> {
 
 /// Выполняется в копии с правами администратора.
 pub fn apply_elevated(on: bool, claude_exe: Option<&str>, port: Option<u16>) -> i32 {
+    // сначала маршрут Desktop, потом запрет: иначе Desktop на миг остался бы без сети.
+    // И до удаления старых правил: политика не записалась — защита остаётся прежней, а не пропадает
+    if on && let Some(p) = port && !set_policy(Some(&policy_url(p))) { return 4; }
     for r in [RULE_NET, RULE_UDP] { netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={r}")]); }
     if !on { return if set_policy(None) { 0 } else { 4 }; }
-    // сначала маршрут Desktop, потом запрет: иначе Desktop на миг остался бы без сети
-    if let Some(p) = port && !set_policy(Some(&policy_url(p))) { return 4; }
     let nets = crate::bridge::ANTHROPIC_NETS.iter().map(|(n, b)| format!("{n}/{b}")).collect::<Vec<_>>().join(",");
     let ok = netsh(&["advfirewall", "firewall", "add", "rule", &format!("name={RULE_NET}"), "dir=out", "action=block",
         &format!("remoteip={nets}"), "profile=any", "enable=yes", &format!("description={GROUP}: Anthropic is reachable only through the RustyCH bridge")]);

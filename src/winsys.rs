@@ -63,10 +63,17 @@ fn check(r: u32) -> io::Result<()> {
 pub fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
     let (key, name) = (wide(key), wide(name));
     let mut buf = vec![0u16; 1024];
-    let mut n = (buf.len() * 2) as u32;
-    // SAFETY: строки с NUL, буфер на 1024 UTF-16 символа, размер в байтах передан
-    let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
-    (r == 0).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+    loop {
+        let mut n = (buf.len() * 2) as u32;
+        // SAFETY: строки с NUL, размер буфера в байтах передан
+        let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, null_mut(), buf.as_mut_ptr().cast(), &mut n) };
+        match r {
+            0 => return Some(String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)])),
+            // длинное значение (NO_PROXY бывает в тысячи символов): Windows сказала, сколько нужно
+            windows_sys::Win32::Foundation::ERROR_MORE_DATA if n as usize > buf.len() * 2 => buf = vec![0u16; (n as usize).div_ceil(2)],
+            _ => return None,
+        }
+    }
 }
 
 /// DWORD из реестра. Нет значения — None.

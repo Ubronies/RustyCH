@@ -91,6 +91,9 @@ pub fn sync(on: bool, bridge: u16) -> Result<(), String> {
 /// выходе он перепишет профиль без нашей настройки, — меняем профиль и открываем Gemini снова.
 /// Не закрылся за 5 с — остаётся `waiting`, окно допишет, когда закроют.
 pub fn sync_now(on: bool, bridge: u16) -> Result<(), String> {
+    // по одному: иначе «выключить», пока «включить» ждёт закрытия Gemini, ничего не сделает, а «включить» допишет прокси
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     sync(on, bridge)?;
     if !waiting() { return Ok(()); }
     gemini(true);

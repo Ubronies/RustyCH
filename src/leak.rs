@@ -18,8 +18,11 @@ pub fn check(port: u16, locked: Option<&str>, current_ip: Option<&str>) -> Vec<(
         (false, "Claude Code: HTTPS_PROXY не на мосту — Claude Code пойдёт напрямую. Включите на «Защите»".into())
     });
 
-    if let Some(np) = crate::envvar::get("NO_PROXY").or_else(|| crate::envvar::get("no_proxy")) && no_proxy_leaks(&np) {
-        out.push((false, format!("NO_PROXY = {np}: в нём Anthropic или «*», Claude Code пойдёт мимо моста")));
+    // как у процесса: переменная пользователя важнее машинной; имена в реестре без учёта регистра
+    let np = crate::envvar::get("NO_PROXY").or_else(|| crate::winsys::reg_str(
+        windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "NO_PROXY"));
+    if let Some(h) = np.as_deref().and_then(no_proxy_leak) {
+        out.push((false, format!("NO_PROXY: «{h}» — Claude Code пойдёт к Anthropic мимо моста")));
     }
 
     out.push(match crate::guard::policy() {
@@ -61,8 +64,9 @@ fn via_bridge(port: u16) -> Result<(), String> {
     if line.split_whitespace().nth(1) == Some("200") { Ok(()) } else { Err(format!("ответ «{}»", line.lines().next().unwrap_or("").trim())) }
 }
 
-fn no_proxy_leaks(np: &str) -> bool {
-    np.split([',', ';', ' ']).map(|h| h.trim().to_ascii_lowercase()).any(|h| {
+/// Запись NO_PROXY, по которой Claude Code пойдёт мимо моста (значение бывает в тысячи символов — показываем её одну).
+fn no_proxy_leak(np: &str) -> Option<String> {
+    np.split([',', ';', ' ']).map(|h| h.trim().to_ascii_lowercase()).find(|h| {
         h == "*" || ["anthropic.com", "claude.ai", "claude.com"].iter().any(|d| h.trim_start_matches(['*', '.']).ends_with(d))
     })
 }
@@ -86,11 +90,11 @@ mod tests {
     use super::*;
     #[test]
     fn no_proxy_that_lets_claude_around_the_bridge() {
-        assert!(no_proxy_leaks("localhost,.anthropic.com"));
-        assert!(no_proxy_leaks("*"));
-        assert!(no_proxy_leaks("10.0.0.0/8, claude.ai"));
-        assert!(!no_proxy_leaks("localhost,127.0.0.1,.corp.local"));
-        assert!(!no_proxy_leaks("*.corp.local, localhost"));
-        assert!(!no_proxy_leaks(""));
+        assert_eq!(no_proxy_leak("localhost,.Anthropic.com").as_deref(), Some(".anthropic.com"));
+        assert_eq!(no_proxy_leak("*").as_deref(), Some("*"));
+        assert_eq!(no_proxy_leak("10.0.0.0/8, claude.ai").as_deref(), Some("claude.ai"));
+        assert_eq!(no_proxy_leak("localhost,127.0.0.1,.corp.local"), None);
+        assert_eq!(no_proxy_leak("*.corp.local, localhost"), None);
+        assert_eq!(no_proxy_leak(""), None);
     }
 }
