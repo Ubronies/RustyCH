@@ -36,9 +36,11 @@ fn in_net(ip: IpAddr, net: &str, bits: u8) -> bool {
 }
 
 /// Gemini (приложение, сайт, AI Studio, API) и Antigravity — из Clod Helper (tasks.rs). Включаются выключателем «Gemini».
+/// robinfrontend-pa — сервер GeminiConnector, businessaicode — модель Antigravity для рабочих аккаунтов (строки в их exe).
 pub const GOOGLE: &[&str] = &[
     "gemini.google.com", "gemini.google", "aistudio.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
-    "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com",
+    "robinfrontend-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com", "businessaicode.googleapis.com",
 ];
 
 fn listed(host: &str, list: &[&str]) -> bool {

@@ -125,6 +125,38 @@ fn write(c: &Conf) -> Result<(), String> {
     Ok(())
 }
 
+/// Встроенный вход Gemini (Argo в `gemini_native.node`, на curl) без ключа EnableProxyResolver в этом файле
+/// ходит мимо настроек прокси Windows. Ключ читается при запуске Gemini.
+fn sys_prefs() -> std::path::PathBuf {
+    crate::winsys::known_folder_local_appdata().join(r"Google\Gemini\Config\sys_preferences.json")
+}
+
+/// Содержимое sys_preferences.json с EnableProxyResolver: true, прочие ключи как были. None — уже стоит.
+fn with_resolver(text: Option<&str>) -> Result<Option<String>, String> {
+    let text = text.map(|t| t.trim_start_matches('\u{feff}')).filter(|t| !t.trim().is_empty()).unwrap_or("{}");
+    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("sys_preferences.json Gemini не разобрать: {e}"))?;
+    let o = v.as_object_mut().ok_or("sys_preferences.json Gemini — не объект JSON")?;
+    if o.get("EnableProxyResolver") == Some(&serde_json::Value::Bool(true)) { return Ok(None); }
+    o.insert("EnableProxyResolver".into(), true.into());
+    serde_json::to_string_pretty(&v).map(Some).map_err(|e| e.to_string())
+}
+
+/// Включить ключ, если Gemini установлен. При выключении Gemini ключ не убираем: с ним вход Gemini
+/// просто слушает настройки прокси Windows, как любая программа.
+fn resolver_on() -> Result<bool, String> {
+    let path = sys_prefs();
+    let Some(cfg) = path.parent() else { return Ok(false) };
+    if !cfg.parent().is_some_and(|g| g.is_dir()) { return Ok(false); }
+    let old = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Не прочитать {}: {e}", path.display())),
+    };
+    let Some(new) = with_resolver(old.as_deref())? else { return Ok(false) };
+    std::fs::create_dir_all(cfg).and_then(|_| std::fs::write(&path, new)).map_err(|e| format!("Не записать {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 /// Включить или выключить. Включение запоминает прежние настройки (если там не наш PAC), выключение их возвращает.
 pub fn set(on: bool, bridge: u16) -> Result<(), String> {
     let now = read()?;
@@ -136,6 +168,12 @@ pub fn set(on: bool, bridge: u16) -> Result<(), String> {
             crate::config::update(|s| s.gemini_saved = Some(now.clone()));
         }
         write(&Conf::ours(bridge))?;
+        match resolver_on() {
+            Ok(true) => crate::journal::add(crate::journal::Level::Info,
+                "Встроенному входу Gemini включены настройки прокси Windows (sys_preferences.json). Перезапусти Gemini целиком, вместе со значком в трее"),
+            Ok(false) => {}
+            Err(e) => crate::journal::add(crate::journal::Level::Warn, e),
+        }
     } else if now.is_ours() {
         let saved = crate::config::load().gemini_saved;
         write(&saved.filter(|c| !c.is_ours()).unwrap_or(Conf { flags: DIRECT, ..Default::default() }))?;
@@ -160,5 +198,17 @@ mod tests {
         // адрес остался, а флаг сценария снят — это не наш и не чужой
         assert!(!Conf { flags: DIRECT, pac_url: Some(pac_url(1488)), ..Default::default() }.is_ours());
         assert_eq!(Conf { flags: DIRECT | 8, ..Default::default() }.foreign(), None);
+    }
+
+    #[test]
+    fn resolver_pref() {
+        let v = |s: Option<String>| serde_json::from_str::<serde_json::Value>(&s.unwrap()).unwrap();
+        assert_eq!(v(with_resolver(None).unwrap()), serde_json::json!({ "EnableProxyResolver": true }));
+        // чужие ключи остаются, false меняется на true, BOM не мешает
+        let got = v(with_resolver(Some("\u{feff}{\"DisableCRLCheck\": true, \"EnableProxyResolver\": false}")).unwrap());
+        assert_eq!(got, serde_json::json!({ "DisableCRLCheck": true, "EnableProxyResolver": true }));
+        assert_eq!(with_resolver(Some("{\"EnableProxyResolver\": true}")).unwrap(), None);
+        // испорченный файл не затираем
+        assert!(with_resolver(Some("{oops")).is_err() && with_resolver(Some("[1]")).is_err());
     }
 }

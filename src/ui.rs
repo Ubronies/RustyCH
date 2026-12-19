@@ -383,8 +383,10 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_gemini_warn(s.gemini && !listening);
     a.set_gemini_note(if !s.gemini {
         "Приложение Gemini, gemini.google.com и Antigravity — через тот же прокси. Остальной Google и другие сайты — напрямую.".to_string()
+    } else if listening && env_on {
+        format!("Gemini идёт через мост :{gport} (сценарий в настройках прокси Windows), Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
     } else if listening {
-        format!("Адреса Gemini идут через мост :{gport} (сценарий в настройках прокси Windows). Gemini и браузеры подхватят сами.")
+        format!("Gemini идёт через мост :{gport}. Antigravity и Gemini CLI берут прокси из HTTPS_PROXY — включи «Claude Code через мост».")
     } else if sn.as_ref().is_some_and(|x| x.version != VERSION) {
         format!("Мост старой версии и не слушает :{gport} — обновится, когда Claude будет закрыт.")
     } else {
