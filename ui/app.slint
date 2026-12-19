@@ -22,12 +22,14 @@ export struct ProxyRow {
 export struct EventRow { time: string, text: string, level: int }
 export struct LeakRow { ok: bool, text: string }
 export struct HostRow { host: string, via: bool, count: int, ago: string }
+export struct AppRow { name: string, state: string, dot: int }
 
 export global App {
     in-out property <int> page;
     // bridge process and updates
     in property <bool> bridge-up;
     in property <string> bridge-text;
+    in property <bool> bridge-old;
     in property <string> update-text;
     in property <bool> update-busy;
     in property <bool> update-ready;
@@ -37,6 +39,7 @@ export global App {
     callback restart-now();
     callback set-auto-update(bool);
     callback start-bridge();
+    callback update-bridge();
     // overview
     in property <int> level;            // 0 all good, 1 attention, 2 Claude offline, 3 nothing set up
     in property <string> headline;
@@ -101,6 +104,7 @@ export global App {
     // journal
     in property <[EventRow]> events;
     in property <[HostRow]> hosts;
+    in property <[AppRow]> apps;
     // settings
     in property <string> version;
     in-out property <string> port-msg;
@@ -724,7 +728,7 @@ component Journal inherits VerticalLayout {
     alignment: start;
     HorizontalLayout {
         Section { title: "Журнал"; horizontal-stretch: 1; }
-        VerticalLayout { alignment: center; Segmented { options: ["События", "Куда ходил мост"]; segment-width: 140px; selected <=> root.tab; } }
+        VerticalLayout { alignment: center; Segmented { options: ["События", "Куда ходил мост", "Программы"]; segment-width: 140px; selected <=> root.tab; } }
     }
     if tab == 0: Card {
         height: ev.preferred-height;
@@ -752,6 +756,21 @@ component Journal inherits VerticalLayout {
                 Text { text: h.count + " × · " + h.ago; color: Theme.tertiary; font-family: Theme.font; font-size: Theme.caption; width: 110px; horizontal-alignment: right; vertical-alignment: center; }
             }
         }
+    }
+    if tab == 2: Card {
+        height: ap.preferred-height;
+        ap := VerticalLayout {
+            padding-top: 6px; padding-bottom: 6px;
+            for r in App.apps: HorizontalLayout {
+                padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px; spacing: 14px;
+                VerticalLayout { alignment: center; Dot { state: r.dot; } }
+                Label { text: r.name; width: 130px; }
+                Label { text: r.state; wrap: word-wrap; horizontal-stretch: 1; color: r.dot == 3 ? Theme.tertiary : Theme.text; }
+            }
+        }
+    }
+    if tab == 2: Caption {
+        text: "Раз в 5 секунд, по живым соединениям. Мимо моста не считаются свой компьютер, домашняя сеть и DNS-серверы. Тревога — запись в журнал и уведомление: для Claude, если он направлен в мост, для Gemini — если через мост у него нет ни одного соединения (вход в аккаунт Google у Gemini всегда идёт напрямую). Antigravity только показываю.";
     }
 }
 
@@ -793,6 +812,7 @@ component Settings inherits VerticalLayout {
                 sub-color: App.bridge-up ? Theme.secondary : Theme.red;
                 dot: App.bridge-up ? 0 : 2;
                 if !App.bridge-up: VerticalLayout { alignment: center; Button { text: "Запустить"; primary: true; clicked => { App.start-bridge(); } } }
+                if App.bridge-old: VerticalLayout { alignment: center; Button { text: "Обновить мост"; primary: true; clicked => { App.update-bridge(); } } }
             }
             Rectangle { height: 1px; background: Theme.separator; }
             Row {

@@ -19,6 +19,7 @@ mod link;
 mod path;
 mod route_table;
 mod transfer;
+mod traffic;
 mod tray;
 mod trayicon;
 mod ui;

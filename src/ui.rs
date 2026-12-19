@@ -8,7 +8,7 @@ use crate::tools::{export, wipe};
 use crate::tray::{self, TrayCmd};
 use crate::trayicon::{self, State};
 use crate::upstream::Upstream;
-use crate::{claude_app, clod, config, envvar, guard, install, update, winsys};
+use crate::{claude_app, clod, config, envvar, guard, install, traffic, update, winsys};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -46,7 +46,7 @@ struct ToolsInfo {
 
 /// Обновление: `ready` — версия уже лежит на месте exe и ждёт перезапуска.
 #[derive(Clone, Default)]
-struct UpdateInfo { busy: bool, ready: Option<String>, text: String, bridge_waits: Option<String> }
+struct UpdateInfo { busy: bool, ready: Option<String>, text: String }
 
 thread_local! {
     static WIN: RefCell<Option<MainWindow>> = const { RefCell::new(None) };
@@ -62,6 +62,10 @@ thread_local! {
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
     /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
     static AUTO: Cell<Option<winsys::Auto>> = const { Cell::new(None) };
+    /// кто сейчас в сети и как (раз в 5 с)
+    static TRAFFIC: RefCell<traffic::Snapshot> = RefCell::new(Default::default());
+    /// сколько замеров подряд Claude Desktop, Claude Code, Gemini ходят мимо моста
+    static BYPASS: Cell<[u8; 3]> = const { Cell::new([0; 3]) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
@@ -102,7 +106,7 @@ pub fn run(hidden: bool, after: bool) {
     WIN.with(|c| *c.borrow_mut() = Some(w.clone_strong()));
     apply_theme(&w);
     tray::install(on_cmd);
-    if after { tray::toast(&format!("RustyCH обновлён до {VERSION}"), "Мост обновится, когда Claude будет закрыт"); }
+    if after { tray::toast(&format!("RustyCH обновлён до {VERSION}"), "Мост обновится сам, когда Claude будет закрыт, или сразу кнопкой в «Настройках»"); }
     refresh_guard();
     tick();
     if !hidden { open(); }
@@ -143,6 +147,14 @@ fn apply_theme(w: &MainWindow) {
     let dark = config::load().dark;
     t.set_dark(dark.unwrap_or_else(winsys::system_dark));
     w.global::<App>().set_theme(match dark { None => 0, Some(false) => 1, Some(true) => 2 });
+}
+
+/// Прокси в Gemini по действию человека: открытый Gemini закрывается и открывается снова — до 5 с, поэтому фоном.
+fn gemini_now(on: bool, port: u16) {
+    std::thread::spawn(move || {
+        if let Err(e) = crate::gemini::sync_now(on, port) { journal::add(Level::Bad, e); }
+        later(|| if let Some(w) = win() { fill(&w) });
+    });
 }
 
 fn start_bridge() {
@@ -274,9 +286,10 @@ fn tick() {
     if n == UPDATE_FIRST_S || (n > UPDATE_FIRST_S && n % UPDATE_EVERY_S == UPDATE_FIRST_S) {
         if config::load().auto_update { check_update(); }
     }
-    if n % 30 == 0 { maybe_update_bridge(); }
+    if n % 30 == 0 { update_bridge(false); }
 
     let s = config::load();
+    if n % 5 == 1 { refresh_traffic(s.port); }
     if crate::gemini::waiting() && let Err(e) = crate::gemini::sync(s.gemini, s.port) { journal::add(Level::Bad, e); }
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = envvar::ours(s.port);
@@ -395,7 +408,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     } else if listening {
         format!("Gemini идёт через мост :{gport}. Antigravity и Gemini CLI берут прокси из HTTPS_PROXY — включи «Claude Code через мост».")
     } else if sn.as_ref().is_some_and(|x| x.version != VERSION) {
-        format!("Мост старой версии и не слушает :{gport} — обновится, когда Claude будет закрыт.")
+        format!("Мост старой версии и не слушает :{gport} — обнови его в «Настройках».")
     } else {
         format!("Мост не слушает :{gport} — порт занят? Подробности в журнале.")
     }.into());
@@ -434,6 +447,16 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_clod_busy(t.clod_busy);
     a.set_clod_msg(t.clod_msg.into());
 
+    // программы
+    let t = TRAFFIC.with(|x| x.borrow().clone());
+    let alarm = BYPASS.with(Cell::get).map(|n| n >= 2);
+    a.set_apps(model(vec![
+        app_row("Claude Desktop", &t.desktop, false, alarm[0]),
+        app_row("Claude Code", &t.code, true, alarm[1]),
+        app_row("Gemini", &t.gemini, false, alarm[2]),
+        app_row("Antigravity", &t.antigravity, false, false),
+    ]));
+
     // журнал: общий файл, туда пишут и окно, и мост
     // разбор журнала (до 96 КБ) — только когда он на экране
     if a.get_page() == 4 {
@@ -451,11 +474,13 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
 
     // мост и обновления
     let u = UPD.with(|u| u.borrow().clone());
+    let old = sn.as_ref().is_some_and(|x| update::is_newer(VERSION, &x.version));
     a.set_bridge_up(sn.is_some());
-    a.set_bridge_text(match (&sn, &u.bridge_waits) {
-        (None, _) => "Не запущен: Claude без сети".to_string(),
-        (Some(x), Some(v)) => format!("Версия {}, порт {}. Обновится до {v}, когда Claude будет закрыт", x.version, x.port),
-        (Some(x), None) => format!("Работает отдельно от окна: версия {}, порт {}", x.version, x.port),
+    a.set_bridge_old(old);
+    a.set_bridge_text(match &sn {
+        None => "Не запущен: Claude без сети".to_string(),
+        Some(x) if old => format!("Версия {}, порт {}. До {VERSION} обновится сам, когда Claude закроют. Кнопкой — сейчас: оборвутся только ответы, которые идут в эту секунду", x.version, x.port),
+        Some(x) => format!("Работает отдельно от окна: версия {}, порт {}", x.version, x.port),
     }.into());
     a.set_update_busy(u.busy);
     a.set_update_ready(u.ready.is_some());
@@ -540,20 +565,16 @@ fn restart(hidden: bool) {
     }
 }
 
-/// Мост старее окна — перезапустить его новой копией, но только когда Claude закрыт:
-/// перезапуск рвёт соединения, а посреди ответа это хуже, чем подождать.
-fn maybe_update_bridge() {
+/// Мост старее окна — перезапустить его новой копией. Сам (`now` = false) — только когда Claude закрыт:
+/// перезапуск рвёт идущие ответы. Кнопкой — сразу: Claude и Gemini переподключатся сами, а мимо
+/// прокси за эту секунду ничего не уйдёт — без моста им просто некуда.
+fn update_bridge(now: bool) {
     let Some(sn) = snap() else { return };
-    if !update::is_newer(VERSION, &sn.version) {
-        UPD.with(|u| u.borrow_mut().bridge_waits = None);
-        return;
-    }
-    UPD.with(|u| u.borrow_mut().bridge_waits = Some(VERSION.into()));
+    if !update::is_newer(VERSION, &sn.version) { return; }
     // пока мост обновляется, tick его не поднимает: иначе два запуска разом пишут один exe
     if BRIDGE_UPDATING.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
-        let r = wipe::running();
-        if !r.desktop_running && r.cli_running == 0 {
+        if now || { let r = wipe::running(); !r.desktop_running && r.cli_running == 0 } {
             link::stop();
             match link::start() {
                 Ok(()) => journal::add(Level::Good, format!("Мост обновлён: {} → {VERSION}", sn.version)),
@@ -565,6 +586,55 @@ fn maybe_update_bridge() {
 }
 
 // ─── фон ─────────────────────────────────────────────────────────
+
+fn addrs(v: &[std::net::SocketAddr]) -> String {
+    let head: Vec<String> = v.iter().take(3).map(ToString::to_string).collect();
+    if v.len() > 3 { format!("{} и ещё {}", head.join(", "), v.len() - 3) } else { head.join(", ") }
+}
+
+fn app_row(name: &str, a: &traffic::App, sessions: bool, alarm: bool) -> AppRow {
+    let state = if a.procs == 0 { "Не запущен".to_string() } else {
+        let mut v = Vec::new();
+        if sessions { v.push(plural(a.procs as u64, "сессия", "сессии", "сессий")); }
+        v.push(match a.via { 0 => "через мост сейчас ничего".to_string(), n => format!("через мост: {}", plural(n as u64, "соединение", "соединения", "соединений")) });
+        if !a.direct.is_empty() { v.push(format!("мимо моста: {}", addrs(&a.direct))); }
+        v.join(" · ")
+    };
+    AppRow { name: name.into(), state: state.into(), dot: if a.procs == 0 { 3 } else if alarm { 2 } else if a.direct.is_empty() { 0 } else { 1 } }
+}
+
+/// Кто ходит мимо моста так, что надо бить тревогу: [Claude Desktop, Claude Code, Gemini]. Только тот, кого
+/// направили в мост. Вход в аккаунт Google у Gemini (Argo) ходит напрямую всегда — тревожно, только если
+/// через мост у Gemini нет ничего.
+fn bypassing(t: &traffic::Snapshot, desktop_ours: bool, env_on: bool, gemini_on: bool) -> [bool; 3] {
+    [
+        desktop_ours && !t.desktop.direct.is_empty(),
+        env_on && !t.code.direct.is_empty(),
+        gemini_on && t.gemini.via == 0 && !t.gemini.direct.is_empty(),
+    ]
+}
+
+/// Замер соединений фоном; тревога — после двух замеров подряд (10 с): короткое соединение
+/// при запуске программы — ещё не утечка. Одна запись и одно уведомление на случай.
+fn refresh_traffic(port: u16) {
+    std::thread::spawn(move || {
+        let t = traffic::snapshot(port);
+        let s = config::load();
+        let bad = bypassing(&t, guard::policy_ours(port), envvar::ours(port), s.gemini);
+        later(move || {
+            let mut n = BYPASS.with(Cell::get);
+            for (i, (name, a)) in [("Claude Desktop", &t.desktop), ("Claude Code", &t.code), ("Gemini", &t.gemini)].into_iter().enumerate() {
+                n[i] = if bad[i] { n[i].saturating_add(1) } else { 0 };
+                if n[i] == 2 {
+                    journal::add(Level::Warn, format!("{name} ходит мимо моста: {}", addrs(&a.direct)));
+                    tray::toast(&format!("{name} ходит мимо моста"), "Куда — в «Журнал → Программы»");
+                }
+            }
+            BYPASS.with(|b| b.set(n));
+            TRAFFIC.with(|x| *x.borrow_mut() = t);
+        });
+    });
+}
 
 fn refresh_guard() {
     // прямое соединение уже раз прошло — не повторяем: каждая проверка уходила бы к Anthropic с настоящего IP.
@@ -744,9 +814,8 @@ fn wire(w: &MainWindow) {
     });
     a.on_gemini(|on| {
         config::update(|s| s.gemini = on);
-        if let Err(e) = crate::gemini::sync(on, config::load().port) { journal::add(Level::Bad, e); }
         link::send(Cmd::Reload);
-        if let Some(w) = win() { fill(&w); }
+        gemini_now(on, config::load().port);
     });
     a.on_scan_tools(scan_tools);
     a.on_wipe(|| {
@@ -870,7 +939,7 @@ fn wire(w: &MainWindow) {
                     config::update(|s| s.port = p);
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
-                    if config::load().gemini && let Err(e) = crate::gemini::sync(true, p) { journal::add(Level::Bad, e); }
+                    if config::load().gemini { gemini_now(true, p); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
                     refresh_guard();
@@ -903,6 +972,7 @@ fn wire(w: &MainWindow) {
         if let Some(w) = win() { fill(&w); }
     });
     a.on_start_bridge(|| if link::running() { restart_bridge() } else { start_bridge() });
+    a.on_update_bridge(|| update_bridge(true));
     a.on_page_shown(|p| {
         CAN_IMPORT.with(|c| *c.borrow_mut() = None);
         if let Some(w) = win() { fill(&w); }
@@ -927,6 +997,19 @@ mod tests {
         assert_eq!(plural(22, "файл", "файла", "файлов"), "22 файла");
         assert_eq!(plural(0, "файл", "файла", "файлов"), "0 файлов");
         assert_eq!(bytes(167 << 20), "167 МБ");
+    }
+
+    #[test]
+    fn bypass_alarm() {
+        let out: std::net::SocketAddr = "160.79.104.10:443".parse().unwrap();
+        let app = |via, direct: bool| traffic::App { procs: 1, via, direct: if direct { vec![out] } else { vec![] } };
+        let t = |d, c, g| traffic::Snapshot { desktop: d, code: c, gemini: g, antigravity: app(0, true) };
+        // все мимо, но в мост никого не направляли — тревоги нет; Antigravity не в счёт никогда
+        assert_eq!(bypassing(&t(app(0, true), app(0, true), app(0, true)), false, false, false), [false; 3]);
+        assert_eq!(bypassing(&t(app(3, true), app(1, true), app(0, true)), true, true, true), [true; 3]);
+        // Gemini: Argo напрямую при живом мосте — норма; ничего через мост — тревога
+        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(12, true)), true, true, true), [false; 3]);
+        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(0, false)), true, true, true), [false; 3]);
     }
 
     #[test]

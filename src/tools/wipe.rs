@@ -1209,7 +1209,7 @@ struct Procs {
 /// каждый вызов, но таблица общая: путь, владелец и командная строка
 /// читаются один раз на процесс, а не заново каждые 5 с опроса
 /// «Инструментов» (замер: 33-42 мс на новую таблицу, 15-21 мс на общую).
-fn process_list() -> std::sync::MutexGuard<'static, sysinfo::System> {
+pub(crate) fn process_list() -> std::sync::MutexGuard<'static, sysinfo::System> {
     use std::sync::{Mutex, OnceLock};
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     static SYS: OnceLock<Mutex<System>> = OnceLock::new();
@@ -1258,11 +1258,12 @@ fn processes(env: &Env) -> Procs {
         let exe = p.exe().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let from_data = !exe.is_empty() && data.iter().any(|d| exe.starts_with(d.as_str()));
         if name == "claude.exe" {
-            // Store: …\WindowsApps\AnthropicPBC.Claude_…\app\claude.exe;
+            // Store: …\WindowsApps\AnthropicPBC.Claude_…\app\claude.exe (или Claude_…);
             // установщик: %LOCALAPPDATA%\AnthropicClaude\app-x.y.z\claude.exe.
             let is_desktop = !from_data
                 && (desktop_exe.as_deref().is_some_and(|d| d == exe)
                     || exe.contains("\\windowsapps\\anthropicpbc.claude_")
+                    || exe.contains("\\windowsapps\\claude_")
                     || exe.contains("\\anthropicclaude\\"));
             if is_desktop {
                 out.desktop.push(pid.as_u32());
@@ -1366,6 +1367,12 @@ pub fn scan() -> Scan {
 fn running_env(env: &Env) -> Running {
     let p = processes(env);
     Running { desktop_running: !p.desktop.is_empty(), cli_running: p.cli.len() as u32 }
+}
+
+/// Процессы Claude для вкладки «Программы»: (Desktop вместе со всем, что он запустил; отдельный Claude Code).
+pub fn claude_pids() -> (Vec<u32>, Vec<u32>) {
+    let p = processes(&env());
+    (p.desktop.into_iter().chain(p.helpers).collect(), p.cli)
 }
 
 /// Только запущенные процессы - для частого опроса (скан папок дорогой).

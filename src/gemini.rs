@@ -1,7 +1,8 @@
 //! Gemini через прокси. Приложение Gemini для Windows (Electron) не запускается с `--proxy-server`,
 //! но читает настройку `proxy` из своего профиля (`%APPDATA%\gemini\Preferences`): пишем туда вход
 //! моста `127.0.0.1:<порт+2>` — всё приложение идёт через прокси, браузеры и Windows не трогаем.
-//! Открытый Gemini перезапишет профиль при выходе, поэтому пишем, только когда он закрыт (`waiting`).
+//! Открытый Gemini перезапишет профиль при выходе, поэтому пишем, только когда он закрыт: по действию
+//! человека закрываем его сами и открываем снова (`sync_now`), в фоне — ждём (`waiting`).
 //! Его помощник GeminiConnector и Antigravity (Go) берут прокси из HTTPS_PROXY — эти адреса умный
 //! режим моста тоже ведёт через прокси (`bridge::GOOGLE`).
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -44,12 +45,20 @@ fn with_proxy(text: Option<&str>, bridge: Option<u16>) -> Result<Option<String>,
     serde_json::to_string(&v).map(Some).map_err(|e| e.to_string())
 }
 
-fn running() -> bool {
+/// Запущен ли Gemini; `kill` — заодно завершить все его процессы.
+fn gemini(kill: bool) -> bool {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
-    sys.processes().values().any(|p| p.name().eq_ignore_ascii_case("Gemini.exe"))
+    let mut any = false;
+    for p in sys.processes().values().filter(|p| p.name().eq_ignore_ascii_case("Gemini.exe")) {
+        any = true;
+        if kill { p.kill(); }
+    }
+    any
 }
+
+fn running() -> bool { gemini(false) }
 
 static WAITING: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +84,23 @@ pub fn sync(on: bool, bridge: u16) -> Result<(), String> {
     } else {
         "Прокси убран из Gemini".to_string()
     });
+    Ok(())
+}
+
+/// Для действий человека (галочка, порт, удаление): открытый Gemini закрываем сами — жёстко, иначе на
+/// выходе он перепишет профиль без нашей настройки, — меняем профиль и открываем Gemini снова.
+/// Не закрылся за 5 с — остаётся `waiting`, окно допишет, когда закроют.
+pub fn sync_now(on: bool, bridge: u16) -> Result<(), String> {
+    sync(on, bridge)?;
+    if !waiting() { return Ok(()); }
+    gemini(true);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(250)); }
+    sync(on, bridge)?;
+    if !waiting() {
+        // тот же файл, что у ярлыка в «Пуске»
+        let _ = std::process::Command::new(crate::winsys::known_folder_local_appdata().join(r"Google\Gemini\Gemini.exe")).spawn();
+    }
     Ok(())
 }
 

@@ -159,9 +159,10 @@ pub fn uninstall() {
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
     // прокси моста в Gemini и PAC v0.5.0 в Windows: без моста Gemini остался бы без сети.
-    // Открытый Gemini перезапишет свой профиль при выходе — просим закрыть
+    // Открытый Gemini перезапишет свой профиль при выходе — закрываем его сами
     let _ = crate::gemini::undo_pac();
-    let _ = crate::gemini::sync(false, port);
+    let _ = crate::gemini::sync_now(false, port);
+    // Gemini не закрылся сам — просим
     while crate::gemini::waiting()
         && message("Закройте Gemini полностью, вместе со значком в трее, и нажмите ОК: RustyCH уберёт из него свой прокси.\n\nБез этого Gemini останется без сети.", MB_OKCANCEL | MB_ICONWARNING) == IDOK
     {

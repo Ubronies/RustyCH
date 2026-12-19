@@ -23,7 +23,8 @@ pub fn forget() { *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 fn find() -> Option<String> {
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
-            "Get-AppxPackage -Name AnthropicPBC.Claude,Claude | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation"])
+            // -Name принимает одно имя: «-Name A,B» в PowerShell 5.1 — ошибка и пустой ответ
+            "'AnthropicPBC.Claude','Claude' | ForEach-Object { Get-AppxPackage -Name $_ } | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation"])
         .creation_flags(NO_WINDOW)
         .output()
         .ok()?;
