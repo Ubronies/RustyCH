@@ -37,6 +37,9 @@ pub struct Settings {
     /// Путь Claude.exe, на который в последний раз ставили запрет UDP (чтобы заметить обновление Claude).
     #[serde(default)]
     pub guard_exe: Option<String>,
+    /// Claude.exe, ради которого уже сами открывали окно UAC: отказали — не переспрашиваем до следующего обновления Claude.
+    #[serde(default)]
+    pub guard_asked: Option<String>,
     /// Ставить новые версии с GitHub самой (окно — сразу, мост — когда Claude закрыт).
     #[serde(default = "yes")]
     pub auto_update: bool,

@@ -652,10 +652,46 @@ fn refresh_guard() {
         let desktop_ok = guard::policy_ours(s.port) || matches!(desktop, guard::Policy::Foreign(_));
         // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
         let stale = on && ((exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
+        // dev-сборка не спрашивает сама: её запускают для проверок
+        let ask = claude_updated(on, &exe, &s) && can_update() && winsys::screen_free();
         later(move || {
             GUARD.with(|g| { let mut g = g.borrow_mut(); (g.known, g.on, g.udp, g.verified, g.stale, g.desktop) = (true, on, udp, verified, stale, desktop); });
             AUTO.with(|a| a.set(Some(auto)));
             if let Some(w) = win() { fill(&w); }
+            if ask && !GUARD.with(|g| g.borrow().busy) {
+                config::update(|s| s.guard_asked = exe);
+                journal::add(Level::Info, "Claude Desktop обновился — прошу права перевести защиту на новую версию");
+                apply_guard(true);
+            }
+        });
+    });
+}
+
+/// Claude Desktop обновился (новая папка, правило UDP на старом exe), а про эту версию ещё не спрашивали.
+/// Тогда окно UAC открываем сами: правила брандмауэра без прав администратора не поменять.
+fn claude_updated(on: bool, exe: &Option<String>, s: &config::Settings) -> bool {
+    on && exe.is_some() && *exe != s.guard_exe && *exe != s.guard_asked
+}
+
+/// Поставить или снять защиту одним окном UAC; удалось — запомнить, на какой Claude.exe стоит правило UDP.
+fn apply_guard(on: bool) {
+    GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = true; g.msg.clear(); });
+    std::thread::spawn(move || {
+        claude_app::forget();
+        let exe = claude_app::exe();
+        let port = config::load().port;
+        // политика уже наша (обновился только Claude) — перезапуск Desktop не нужен: правило UDP действует сразу
+        let new_policy = !on || !guard::policy_ours(port);
+        let r = guard::apply(on, exe.as_deref(), port);
+        if r.is_ok() {
+            config::update(|s| s.guard_exe = if on { exe.clone() } else { None });
+            journal::add(if on { Level::Good } else { Level::Warn }, if on { "Защита включена: Claude Desktop через мост, Anthropic мимо прокси закрыт" } else { "Защита снята, Claude Desktop без прокси" });
+            // Desktop читает политику при запуске
+            if new_policy && wipe::running().desktop_running { tray::toast("Перезапустите Claude Desktop", "Тогда он пойдёт через мост по новым настройкам"); }
+        }
+        later(move || {
+            GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = false; g.verified = None; g.msg = r.err().unwrap_or_default(); });
+            refresh_guard();
         });
     });
 }
@@ -781,24 +817,7 @@ fn wire(w: &MainWindow) {
         journal::add(if on { Level::Warn } else { Level::Info }, if on { "Разрешены резервы с другим IP" } else { "Резервы с другим IP запрещены" });
     });
     a.on_relock(|| { link::send(Cmd::Relock); });
-    a.on_guard(|on| {
-        GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = true; g.msg.clear(); });
-        std::thread::spawn(move || {
-            claude_app::forget();
-            let exe = claude_app::exe();
-            let r = guard::apply(on, exe.as_deref(), config::load().port);
-            if r.is_ok() {
-                config::update(|s| s.guard_exe = if on { exe.clone() } else { None });
-                journal::add(if on { Level::Good } else { Level::Warn }, if on { "Защита включена: Claude Desktop через мост, Anthropic мимо прокси закрыт" } else { "Защита снята, Claude Desktop без прокси" });
-                // Desktop читает политику при запуске
-                if wipe::running().desktop_running { tray::toast("Перезапустите Claude Desktop", "Тогда он пойдёт через мост по новым настройкам"); }
-            }
-            later(move || {
-                GUARD.with(|g| { let mut g = g.borrow_mut(); g.busy = false; g.verified = None; g.msg = r.err().unwrap_or_default(); });
-                refresh_guard();
-            });
-        });
-    });
+    a.on_guard(apply_guard);
     a.on_env(|on| {
         let port = config::load().port;
         match envvar::set(on, port) {
@@ -1023,6 +1042,22 @@ mod tests {
         assert_eq!(status(Some(&s), 1, true, true).level, 2);
         s.allow_other_ip = true;
         assert_eq!(status(Some(&s), 1, true, true).level, 0);
+    }
+
+    #[test]
+    fn asks_uac_once_per_claude_update() {
+        let new = Some(r"C:\Program Files\WindowsApps\Claude_2_x64\app\Claude.exe".to_string());
+        let mut s = config::Settings { guard_exe: Some(r"C:\Program Files\WindowsApps\Claude_1_x64\app\Claude.exe".into()), ..Default::default() };
+        assert!(claude_updated(true, &new, &s));
+        // защита выключена или Claude не найден — спрашивать не о чем
+        assert!(!claude_updated(false, &new, &s));
+        assert!(!claude_updated(true, &None, &s));
+        // про эту версию уже спрашивали (отказали) — до следующего обновления молчим
+        s.guard_asked = new.clone();
+        assert!(!claude_updated(true, &new, &s));
+        // защита уже стоит на новом exe
+        (s.guard_exe, s.guard_asked) = (new.clone(), None);
+        assert!(!claude_updated(true, &new, &s));
     }
 
     #[test]

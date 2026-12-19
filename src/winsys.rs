@@ -48,6 +48,14 @@ pub fn known_folder_local_appdata() -> PathBuf { known_folder(&FOLDERID_LocalApp
 /// %APPDATA% от самой Windows: переменная окружения у процесса бывает странной (MSIX-песочница).
 pub fn known_folder_roaming_appdata() -> PathBuf { known_folder(&FOLDERID_RoamingAppData) }
 pub fn known_folder_downloads() -> PathBuf { known_folder(&FOLDERID_Downloads) }
+/// Можно показать окно UAC: нет полноэкранной игры или презентации, экран не заблокирован.
+pub fn screen_free() -> bool {
+    use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, SHQueryUserNotificationState};
+    let mut s = 0;
+    // SAFETY: функция пишет одно число по переданному адресу
+    unsafe { SHQueryUserNotificationState(&mut s) == 0 && (s == QUNS_ACCEPTS_NOTIFICATIONS || s == QUNS_QUIET_TIME) }
+}
+
 /// Папка пользователя (C:\Users\имя).
 pub fn known_folder_profile() -> PathBuf { known_folder(&FOLDERID_Profile) }
 
