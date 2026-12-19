@@ -88,8 +88,9 @@ pub fn run(hidden: bool, after: bool) {
         std::thread::spawn(|| { let _ = winsys::set_autostart(true); later(refresh_guard); });
     }
     if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
-    // сценарий в настройках прокси Windows мог пропасть (сброс сети, чужая программа) — ставим заново
-    if settings.gemini && let Err(e) = crate::gemini::set(true, settings.port) { journal::add(Level::Bad, e); }
+    if let Err(e) = crate::gemini::undo_pac() { journal::add(Level::Bad, e); }
+    // прокси в профиле Gemini мог пропасть (переустановка Gemini) или его выключили при открытом Gemini — доводим
+    if let Err(e) = crate::gemini::sync(settings.gemini, settings.port) { journal::add(Level::Bad, e); }
     start_bridge();
 
     if slint::BackendSelector::new().renderer_name("femtovg".into()).select().is_err() {
@@ -276,6 +277,7 @@ fn tick() {
     if n % 30 == 0 { maybe_update_bridge(); }
 
     let s = config::load();
+    if crate::gemini::waiting() && let Err(e) = crate::gemini::sync(s.gemini, s.port) { journal::add(Level::Bad, e); }
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = envvar::ours(s.port);
     let guard_ok = g.ok();
@@ -380,11 +382,16 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     let gport = crate::gemini::port(s.port);
     let listening = sn.as_ref().is_some_and(|x| x.gemini_port == gport);
     a.set_gemini_on(s.gemini);
-    a.set_gemini_warn(s.gemini && !listening);
-    a.set_gemini_note(if !s.gemini {
-        "Приложение Gemini, gemini.google.com и Antigravity — через тот же прокси. Остальной Google и другие сайты — напрямую.".to_string()
+    let waiting = crate::gemini::waiting();
+    a.set_gemini_warn(waiting || (s.gemini && !listening));
+    a.set_gemini_note(if waiting {
+        format!("Закрой Gemini полностью, вместе со значком в трее, — {} прокси, как только он закроется.", if s.gemini { "пропишу в нём" } else { "уберу из него" })
+    } else if !s.gemini {
+        "Приложение Gemini целиком и Antigravity — через тот же прокси. Прокси прописывается в самом Gemini: браузеры и Windows не трогаем.".to_string()
+    } else if !crate::gemini::installed() {
+        format!("Приложение Gemini не найдено. Antigravity и Gemini CLI идут через :{} (HTTPS_PROXY), если включён «Claude Code через мост».", s.port)
     } else if listening && env_on {
-        format!("Gemini идёт через мост :{gport} (сценарий в настройках прокси Windows), Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
+        format!("Gemini идёт через мост :{gport} (прокси прописан в самом Gemini), Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
     } else if listening {
         format!("Gemini идёт через мост :{gport}. Antigravity и Gemini CLI берут прокси из HTTPS_PROXY — включи «Claude Code через мост».")
     } else if sn.as_ref().is_some_and(|x| x.version != VERSION) {
@@ -736,10 +743,8 @@ fn wire(w: &MainWindow) {
         if let Some(w) = win() { fill(&w); }
     });
     a.on_gemini(|on| {
-        match crate::gemini::set(on, config::load().port) {
-            Ok(()) => journal::add(Level::Info, if on { "Gemini идёт через прокси: сценарий моста в настройках прокси Windows" } else { "Gemini выключен: настройки прокси Windows возвращены" }),
-            Err(e) => journal::add(Level::Bad, e),
-        }
+        config::update(|s| s.gemini = on);
+        if let Err(e) = crate::gemini::sync(on, config::load().port) { journal::add(Level::Bad, e); }
         link::send(Cmd::Reload);
         if let Some(w) = win() { fill(&w); }
     });
@@ -865,7 +870,7 @@ fn wire(w: &MainWindow) {
                     config::update(|s| s.port = p);
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
-                    if config::load().gemini && let Err(e) = crate::gemini::set(true, p) { journal::add(Level::Bad, e); }
+                    if config::load().gemini && let Err(e) = crate::gemini::sync(true, p) { journal::add(Level::Bad, e); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
                     refresh_guard();

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use crate::claude_app::NO_WINDOW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegDeleteTreeW, RegSetKeyValueW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MessageBoxW};
 
 pub const UNINSTALL_ARG: &str = "--uninstall";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyCH";
@@ -158,8 +158,15 @@ pub fn uninstall() {
     // мост — отдельный процесс из папки установки: без остановки его файл не удалить
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
-    // сценарий моста в настройках прокси Windows: без моста он бы никуда не вёл — вернуть прежние
-    let _ = crate::gemini::set(false, port);
+    // прокси моста в Gemini и PAC v0.5.0 в Windows: без моста Gemini остался бы без сети.
+    // Открытый Gemini перезапишет свой профиль при выходе — просим закрыть
+    let _ = crate::gemini::undo_pac();
+    let _ = crate::gemini::sync(false, port);
+    while crate::gemini::waiting()
+        && message("Закройте Gemini полностью, вместе со значком в трее, и нажмите ОК: RustyCH уберёт из него свой прокси.\n\nБез этого Gemini останется без сети.", MB_OKCANCEL | MB_ICONWARNING) == IDOK
+    {
+        let _ = crate::gemini::sync(false, port);
+    }
     let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());

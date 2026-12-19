@@ -171,7 +171,7 @@ fn origin_form(head: &[u8], path: &str, method: &str, version: &str) -> Vec<u8> 
 }
 
 /// Claude Desktop и Gemini: весь их трафик — это сам сервис, поэтому всё через прокси
-/// (внутренние адреса — напрямую, как в режиме «всё через прокси»). Вход Gemini ещё и отдаёт PAC для Windows.
+/// (внутренние адреса — напрямую, как в режиме «всё через прокси»).
 async fn handle(mut client: TcpStream, entry: Entry) {
     let _ = client.set_nodelay(true);
     let Some((head, early)) = read_head(&mut client).await else { return };
@@ -186,10 +186,6 @@ async fn handle(mut client: TcpStream, entry: Entry) {
         let (auth, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".into()));
         let Some((h, p)) = split_authority(auth, 80) else { return reply(&mut client, 400).await };
         (h, p, Some(origin_form(&head, &path, method, version)))
-    } else if entry == Entry::Gemini && method == "GET" && target.starts_with("/gemini.pac") {
-        let body = crate::gemini::pac(lock(&core().settings).port);
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
-        return answer(&mut client, head + &body).await;
     } else {
         // запрос не к прокси (например, страница в браузере стучится на 127.0.0.1) — не обслуживаем
         return reply(&mut client, 400).await;
@@ -259,9 +255,9 @@ mod tests {
         assert!(!via_proxy("notgemini.google.com", Mode::Smart, true));
     }
 
-    /// PAC отдаёт только вход Gemini; страница в браузере, стучащаяся на 127.0.0.1, получает 400.
+    /// Страница в браузере, стучащаяся на 127.0.0.1, получает 400 на любом входе (и старый адрес PAC v0.5.0 тоже).
     #[tokio::test]
-    async fn pac_only_on_gemini_entry() {
+    async fn not_a_proxy_request() {
         crate::core::init(crate::config::Settings::fresh());
         async fn ask(entry: Entry, req: &str) -> String {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -274,10 +270,8 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_string(&mut out)).await.unwrap().unwrap();
             out
         }
-        let pac = ask(Entry::Gemini, "GET /gemini.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
-        assert!(pac.starts_with("HTTP/1.1 200") && pac.contains("FindProxyForURL") && pac.contains("\"gemini.google.com\""), "{pac}");
-        assert!(ask(Entry::Code, "GET /gemini.pac HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
-        assert!(ask(Entry::Gemini, "GET /other HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+        assert!(ask(Entry::Gemini, "GET /gemini.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+        assert!(ask(Entry::Code, "GET /other HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
     }
 
     #[test]
