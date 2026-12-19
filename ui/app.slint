@@ -70,6 +70,9 @@ export global App {
     in property <bool> env-on;
     in property <string> env-current;
     in-out property <int> mode;
+    in property <bool> gemini-on;
+    in property <string> gemini-note;
+    in property <bool> gemini-warn;
     // tools
     in-out property <bool> wipe-desktop: true;
     in-out property <bool> wipe-code: true;
@@ -120,6 +123,7 @@ export global App {
     callback leak-check();
     callback env(bool);
     callback set-mode(int);
+    callback gemini(bool);
     callback scan-tools();
     callback wipe();
     callback archive();
@@ -587,6 +591,15 @@ component Protection inherits VerticalLayout {
                 sub: App.mode == 0 ? "Только Anthropic и его сборщики (Sentry, Datadog, Sift). Остальное — напрямую, быстрее." : "Всё, что приходит в мост. Локалка и внутренние адреса компании всё равно напрямую.";
                 VerticalLayout { alignment: center; Segmented { options: ["Только Claude", "Всё"]; segment-width: 112px; selected: App.mode; controlled: true; changed(i) => { App.set-mode(i); } } }
             }
+            Rectangle { height: 1px; background: Theme.separator; }
+            Row {
+                glyph: "\u{E774}";
+                title: "Gemini через прокси";
+                sub: App.gemini-note;
+                sub-color: App.gemini-warn ? Theme.orange : Theme.secondary;
+                dot: App.gemini-on ? (App.gemini-warn ? 1 : 0) : -1;
+                VerticalLayout { alignment: center; Toggle { on: App.gemini-on; controlled: true; toggled(v) => { App.gemini(v); } } }
+            }
         }
     }
 }
@@ -910,7 +923,7 @@ export component MainWindow inherits Window {
     icon: @image-url("assets/logo.png");
     // one fixed size: every page is laid out for it
     width: 900px;
-    height: 740px;
+    height: 800px;
     background: Theme.backdrop;
     default-font-family: Theme.font;
 

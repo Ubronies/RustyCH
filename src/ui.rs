@@ -88,6 +88,8 @@ pub fn run(hidden: bool, after: bool) {
         std::thread::spawn(|| { let _ = winsys::set_autostart(true); later(refresh_guard); });
     }
     if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
+    // сценарий в настройках прокси Windows мог пропасть (сброс сети, чужая программа) — ставим заново
+    if settings.gemini && let Err(e) = crate::gemini::set(true, settings.port) { journal::add(Level::Bad, e); }
     start_bridge();
 
     if slint::BackendSelector::new().renderer_name("femtovg".into()).select().is_err() {
@@ -375,6 +377,19 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_env_on(env_on);
     a.set_env_current(if env_on { String::new() } else { envvar::get("HTTPS_PROXY").unwrap_or_default() }.into());
     a.set_mode(if s.mode == config::Mode::All { 1 } else { 0 });
+    let gport = crate::gemini::port(s.port);
+    let listening = sn.as_ref().is_some_and(|x| x.gemini_port == gport);
+    a.set_gemini_on(s.gemini);
+    a.set_gemini_warn(s.gemini && !listening);
+    a.set_gemini_note(if !s.gemini {
+        "Приложение Gemini, gemini.google.com и Antigravity — через тот же прокси. Остальной Google и другие сайты — напрямую.".to_string()
+    } else if listening {
+        format!("Адреса Gemini идут через мост :{gport} (сценарий в настройках прокси Windows). Gemini и браузеры подхватят сами.")
+    } else if sn.as_ref().is_some_and(|x| x.version != VERSION) {
+        format!("Мост старой версии и не слушает :{gport} — обновится, когда Claude будет закрыт.")
+    } else {
+        format!("Мост не слушает :{gport} — порт занят? Подробности в журнале.")
+    }.into());
 
     // инструменты
     let t = TOOLS.with(|t| t.borrow().clone());
@@ -718,6 +733,14 @@ fn wire(w: &MainWindow) {
         link::send(Cmd::Reload);
         if let Some(w) = win() { fill(&w); }
     });
+    a.on_gemini(|on| {
+        match crate::gemini::set(on, config::load().port) {
+            Ok(()) => journal::add(Level::Info, if on { "Gemini идёт через прокси: сценарий моста в настройках прокси Windows" } else { "Gemini выключен: настройки прокси Windows возвращены" }),
+            Err(e) => journal::add(Level::Bad, e),
+        }
+        link::send(Cmd::Reload);
+        if let Some(w) = win() { fill(&w); }
+    });
     a.on_scan_tools(scan_tools);
     a.on_wipe(|| {
         let Some(w) = win() else { return };
@@ -832,21 +855,22 @@ fn wire(w: &MainWindow) {
     a.on_set_port(|text| {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {
-            // следующий порт — Claude Desktop
-            Ok(p) if (1024..u16::MAX).contains(&p) => {
+            // следующие два порта — Claude Desktop и Gemini
+            Ok(p) if (1024..u16::MAX - 1).contains(&p) => {
                 let old = config::load().port;
                 if p != old {
                     let env_was = envvar::ours(old);
                     config::update(|s| s.port = p);
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
+                    if config::load().gemini && let Err(e) = crate::gemini::set(true, p) { journal::add(Level::Bad, e); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
                     refresh_guard();
                 }
                 String::new()
             }
-            _ => "Порт — число от 1024 до 65534".into(),
+            _ => "Порт — число от 1024 до 65533".into(),
         };
         w.global::<App>().set_port_msg(msg.into());
         fill(&w);

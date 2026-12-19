@@ -46,6 +46,8 @@ pub struct Core {
     pub current: Mutex<Option<usize>>,
     pub way: Mutex<Option<Way>>,
     pub listen_error: Mutex<Option<String>>,
+    /// Порт входа Gemini, если мост его слушает (0 — нет).
+    pub gemini_port: std::sync::atomic::AtomicU16,
     pub checking: std::sync::atomic::AtomicBool,
     /// Просили проверить, пока шла проверка (например, поменяли список): после неё — ещё круг.
     check_again: std::sync::atomic::AtomicBool,
@@ -74,6 +76,7 @@ impl Core {
         current: Mutex::new(None),
         way: Mutex::new(None),
         listen_error: Mutex::new(None),
+        gemini_port: std::sync::atomic::AtomicU16::new(0),
         checking: std::sync::atomic::AtomicBool::new(false),
         check_again: std::sync::atomic::AtomicBool::new(false),
         last_vpn: Mutex::new(None),
@@ -436,6 +439,9 @@ pub struct Snap {
     pub at: u64,
     pub port: u16,
     pub listen_error: Option<String>,
+    /// Мост слушает вход Gemini (0 — нет; старый мост этого поля не пишет).
+    #[serde(default)]
+    pub gemini_port: u16,
     pub checking: bool,
     pub current: Option<usize>,
     /// 0 — напрямую, 1 — мимо VPN, 2 — через VPN
@@ -465,7 +471,7 @@ pub fn snapshot() -> Snap {
     };
     Snap {
         version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id(), at: unix_now(), port: s.port,
-        listen_error: lock(&c.listen_error).clone(), checking: c.checking.load(Ordering::Relaxed),
+        listen_error: lock(&c.listen_error).clone(), gemini_port: c.gemini_port.load(Ordering::Relaxed), checking: c.checking.load(Ordering::Relaxed),
         current: *lock(&c.current), way, vpn,
         locked_ip: s.locked_ip, allow_other_ip: s.allow_other_ip, proxies,
         hosts: lock(&c.hosts).iter().map(|h| HostSnap { host: h.host.clone(), via_proxy: h.via_proxy, count: h.count, secs_ago: h.at.elapsed().as_secs() }).collect(),

@@ -10,6 +10,7 @@ mod clod;
 mod config;
 mod core;
 mod envvar;
+mod gemini;
 mod guard;
 mod install;
 mod journal;
@@ -55,18 +56,19 @@ fn bridge_main() {
     if !link::claim() { return; }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
     let s = config::load();
-    let port = s.port;
+    let (port, gemini) = (s.port, s.gemini);
     core::init(s);
     journal::add(journal::Level::Info, format!("Мост {} запущен", env!("CARGO_PKG_VERSION")));
-    bridge::restart(rt.handle(), port);
+    bridge::restart(rt.handle(), port, gemini);
     let h = rt.handle().clone();
     link::serve(move |cmd| match cmd {
         link::Cmd::Reload => {
             let c = core::core();
-            let old = core::lock(&c.settings).port;
+            let ports = |s: &config::Settings| (s.port, s.gemini);
+            let old = ports(&core::lock(&c.settings));
             c.reload();
-            let new = core::lock(&c.settings).port;
-            if new != old { bridge::restart(&h, new); }
+            let new = ports(&core::lock(&c.settings));
+            if new != old { bridge::restart(&h, new.0, new.1); }
             h.spawn(core::check_all());
         }
         link::Cmd::Check => { h.spawn(core::check_all()); }

@@ -158,6 +158,8 @@ pub fn uninstall() {
     // мост — отдельный процесс из папки установки: без остановки его файл не удалить
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
+    // сценарий моста в настройках прокси Windows: без моста он бы никуда не вёл — вернуть прежние
+    let _ = crate::gemini::set(false, port);
     let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());

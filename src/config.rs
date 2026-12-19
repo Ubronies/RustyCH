@@ -40,6 +40,12 @@ pub struct Settings {
     /// Ставить новые версии с GitHub самой (окно — сразу, мост — когда Claude закрыт).
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Gemini через прокси: PAC в настройках прокси Windows и адреса Google в умном режиме (см. `gemini`).
+    #[serde(default)]
+    pub gemini: bool,
+    /// Настройки прокси Windows до включения Gemini — вернуть при выключении.
+    #[serde(default)]
+    pub gemini_saved: Option<crate::gemini::Conf>,
 }
 
 fn default_port() -> u16 { DEFAULT_PORT }
