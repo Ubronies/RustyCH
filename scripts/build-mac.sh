@@ -81,7 +81,7 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; t
     echo "подпись: $IDENTITY"
 else
     codesign --force --deep --sign - "$APP"
-    echo "подпись: ad-hoc (нет сертификата «$IDENTITY»)"
+    echo "подпись: ad-hoc (нет сертификата «${IDENTITY}»)"
 fi
 codesign --verify --deep --strict "$APP"
 
