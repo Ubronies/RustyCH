@@ -83,9 +83,9 @@ pub fn scan() -> Found {
     let d = daemons().len();
     if d > 0 { add(true, format!("Системные службы Clod Helper ({d}): возвращают его защиту и политику после перезагрузки")); }
     if Path::new(ROOT_DIR).join("leak-guard.state").exists() {
-        add(true, "Защита pf Clod Helper: без его моста она отрезает программы от Claude и Telegram".into());
+        add(true, "Защита pf Clod Helper: без его моста она отрезает программы от Claude и Telegram — заменю защитой RustyCH".into());
     }
-    if desktop_is_clod() { add(true, "Claude Desktop смотрит в мост Clod Helper (Managed Preferences)".into()); }
+    if desktop_is_clod() { add(true, "Claude Desktop смотрит в мост Clod Helper (Managed Preferences): переведу на мост RustyCH".into()); }
     if env_is_clod() || zsh_has_block() { add(false, "HTTPS_PROXY ведёт в мост Clod Helper: переключу на RustyCH".into()); }
     if dirs_ok() && !data_dirs().is_empty() { add(false, "Папка Clod Helper: настройки, где пароли прокси лежат открытым текстом".into()); }
     if f.installed { add(false, "Программа Clod Helper.app: запускается при входе и ставит свой мост обратно — уйдёт в Корзину".into()); }
@@ -103,6 +103,11 @@ pub fn clean(port: u16) -> Result<Found, String> {
             None => return Err("Пароль администратора не введён, ничего не изменено".into()),
             Some(0) => {}
             Some(c) => return Err(format!("Часть с правами администратора не сработала (код {c}), остальное не трогал")),
+        }
+        // защита RustyCH встала вместо защиты Clod Helper — запомнить, на какой Claude, как при включении кнопкой
+        if crate::guard::exists(crate::guard::RULE_NET) {
+            let exe = crate::claude_app::exe();
+            crate::config::update(|s| s.guard_exe = exe);
         }
     }
     // сначала агенты: мост Clod Helper — агент с KeepAlive, launchd поднял бы его сразу после остановки
@@ -137,12 +142,18 @@ fn run(cmd: &str, args: &[&str]) -> bool { Command::new(cmd).args(args).output()
 
 /// В копии с правами администратора (root). Политика Desktop переводится на наш мост, а не удаляется.
 pub fn clean_elevated(port: Option<u16>) -> i32 {
+    // защита или политика Desktop от Clod Helper была — ставим вместо неё свою: иначе после перезагрузки macOS
+    // сотрёт политику, вернуть её будет некому, и Desktop пойдёт к Anthropic с настоящего IP
+    let had_guard = Path::new(ROOT_DIR).join("leak-guard.state").exists() || desktop_is_clod();
     for p in daemons() {
         if let Some(label) = p.file_stem() { run("/bin/launchctl", &["bootout", &format!("system/{}", label.to_string_lossy())]); }
         let _ = std::fs::remove_file(&p);
     }
     run("/sbin/pfctl", &["-a", ANCHOR, "-F", "all"]);
     if let Ok(t) = std::fs::read_to_string(Path::new(ROOT_DIR).join("leak-guard.token")) { run("/sbin/pfctl", &["-X", t.trim()]); }
+    let _ = std::fs::remove_dir_all(ROOT_DIR);
+    if had_guard && let Some(p) = port && crate::guard::apply_elevated(true, None, Some(p)) == 0 { return 0; }
+    // своя защита не встала (pf занят другой программой) — хотя бы перевести Desktop на наш мост
     let mut code = 0;
     if desktop_is_clod() {
         let file = "/Library/Managed Preferences/com.anthropic.claudefordesktop.plist";
@@ -153,7 +164,6 @@ pub fn clean_elevated(port: Option<u16>) -> i32 {
         run("/usr/bin/killall", &["cfprefsd"]);
         if !ok { code = 1; }
     }
-    let _ = std::fs::remove_dir_all(ROOT_DIR);
     code
 }
 

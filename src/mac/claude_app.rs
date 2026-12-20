@@ -1,9 +1,6 @@
 //! macOS: где стоит Claude Desktop и как его вежливо закрыть.
 use std::path::PathBuf;
 
-/// Совместимость с Windows-версией (флаг «без окна» для дочерних процессов); на Mac не нужен.
-#[allow(dead_code)]
-pub const NO_WINDOW: u32 = 0;
 const BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
 
 /// Исполняемый файл Claude Desktop: /Applications, ~/Applications, иначе поиск Spotlight по bundle id.

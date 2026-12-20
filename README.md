@@ -6,11 +6,11 @@
 
 **Claude всегда выходит в сеть с одного IP — и с VPN, и без.**
 
-Мост-прокси для Claude Code и Claude Desktop под Windows: закреплённый IP, обход VPN,
-брандмауэр против утечек, очистка следов Claude. Один exe на Rust, без установщика и рантаймов.
+Мост-прокси для Claude Code и Claude Desktop под Windows и macOS: закреплённый IP, обход VPN,
+брандмауэр против утечек, очистка следов Claude. Одна программа на Rust, без установщика и рантаймов.
 
-[![Скачать](https://img.shields.io/github/v/release/Ubronies/RustyCH?label=%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C&style=for-the-badge&color=0b7cbf)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH.exe)
-![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0b7cbf?style=for-the-badge)
+[![Скачать для Windows](https://img.shields.io/badge/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-Windows%2010%20%7C%2011-0b7cbf?style=for-the-badge)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH.exe)
+[![Скачать для macOS](https://img.shields.io/badge/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-macOS%2011%2B-0b7cbf?style=for-the-badge)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.zip)
 ![Rust + Slint](https://img.shields.io/badge/Rust-Slint-6ccb5f?style=for-the-badge)
 
 <img src="docs/screens/overview-dark.png" width="760" alt="Обзор: закреплённый IP и путь Claude → мост → мимо VPN → прокси → Anthropic">
@@ -70,8 +70,10 @@ flowchart LR
    macOS 14 и старше: правый клик по RustyCH.app → «Открыть» → «Открыть».
    Или одной командой в Терминале: `xattr -dr com.apple.quarantine ~/Downloads/RustyCH.app`
 3. Если Clod Helper стоит: добавьте прокси (шаг 1 на «Обзоре», кнопка «Из Clod Helper» заберёт его прокси),
-   затем «Инструменты → Следы Clod Helper → Очистить». Его мост, агенты, защита и переменные уберутся,
-   а сама программа уйдёт в Корзину — иначе при входе она запустилась бы и поставила свой мост обратно.
+   закройте Claude и нажмите «Инструменты → Следы Clod Helper → Очистить» (спросит пароль администратора).
+   Его мост, агенты, защита и переменные уберутся, вместо его защиты встанет защита RustyCH, а сама программа
+   уйдёт в Корзину — иначе при входе она запустилась бы и поставила свой мост обратно. Вернуть её можно из Корзины.
+   Потом закройте старые окна Терминала: в них остался адрес старого моста.
 4. Защита на Mac — фильтр pf и политика Claude Desktop в Managed Preferences, спросит пароль администратора.
    Gemini через прокси на Mac пока нет.
 

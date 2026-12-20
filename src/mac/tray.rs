@@ -145,8 +145,9 @@ pub fn activate() {
 /// окно в 800 pt не влезало, и нижние пункты страниц уходили за край. Ниже — страницы прокручиваются.
 pub fn fit_height(want: f32) -> f32 {
     let Some(mtm) = objc2::MainThreadMarker::new() else { return want };
-    let Some(screen) = objc2_app_kit::NSScreen::mainScreen(mtm) else { return want };
-    let free = screen.visibleFrame().size.height as f32 - 28.0 - 8.0;
+    // по самому низкому из экранов: на каком откроется окно, заранее не знаем (ноутбук + монитор)
+    let Some(low) = objc2_app_kit::NSScreen::screens(mtm).iter().map(|s| s.visibleFrame().size.height).reduce(f64::min) else { return want };
+    let free = low as f32 - 28.0 - 8.0;
     want.min(free).max(420.0)
 }
 

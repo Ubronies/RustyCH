@@ -122,7 +122,8 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
 
 pub fn save(s: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    let tmp = path().with_extension("json.tmp");
+    // у окна и моста — свой временный файл: общий они могли писать одновременно и склеить
+    let tmp = path().with_extension(format!("json.tmp-{}", std::process::id()));
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     // через временный файл: сбой посреди записи не оставит пустые настройки
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
