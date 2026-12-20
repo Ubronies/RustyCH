@@ -1,6 +1,6 @@
 [package]
 name = "rustych"
-version = "0.5.4"
+version = "0.5.7"
 edition = "2024"
 description = "Rusty Clod Helper: мост-прокси для Claude — один IP, обход VPN, блокировка Anthropic мимо прокси"
 license = "MIT"
@@ -21,7 +21,7 @@ sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software", "renderer-femtovg"] }
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
     "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Credentials",
@@ -29,6 +29,19 @@ features = [
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_Time", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Networking_WinInet",
 ]
+
+# macOS: Keychain вместо DPAPI, значок в строке меню, шифр файла переноса (на Windows — CNG), время и сокеты
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+security-framework = "3"
+tray-icon = { version = "0.21", default-features = false }
+sha2 = "0.10"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+getrandom = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSAppleEventDescriptor", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSScreen"] }
 
 [build-dependencies]
 slint-build = "1.19"

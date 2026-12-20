@@ -196,11 +196,9 @@ Claude Desktop (одно окно UAC), автозапуск, ярлыки и н
 cargo build --release
 ```
 
-Исходники версии для macOS — в ветке [`macos`](https://github.com/Ubronies/RustyCH/tree/macos), один код с Windows.
-Нужны Rust и Command Line Tools (`xcode-select --install`):
+Для macOS нужны Rust и Command Line Tools (`xcode-select --install`):
 
 ```sh
-git checkout macos
 sh scripts/build-mac.sh          # dist/RustyCH.app и dist/RustyCH-macos.zip
 ```
 

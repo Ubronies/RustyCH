@@ -14,12 +14,20 @@ const KEEP: usize = 300;
 #[macro_export]
 macro_rules! log { ($($t:tt)*) => { $crate::journal::file(&format!($($t)*)) } }
 
+#[cfg(windows)]
 pub fn now() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: структура на стеке, функция только заполняет её
     let t: SYSTEMTIME = unsafe { let mut t = std::mem::zeroed(); GetLocalTime(&mut t); t };
     format!("{:02}.{:02}.{} {:02}:{:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(target_os = "macos")]
+pub fn now() -> String {
+    // SAFETY: localtime_r пишет в структуру на стеке
+    let t = unsafe { let now = libc::time(std::ptr::null_mut()); let mut t: libc::tm = std::mem::zeroed(); libc::localtime_r(&now, &mut t); t };
+    format!("{:02}.{:02}.{} {:02}:{:02}:{:02}", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
 fn path() -> std::path::PathBuf { crate::config::dir().join("journal.log") }

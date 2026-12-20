@@ -510,6 +510,7 @@ fn looks_like_user_data(d: &Path) -> bool {
         .any(|n| d.join(n).exists())
 }
 
+#[cfg(windows)]
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
     let key = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_string();
     if !v.iter().any(|x| key(x) == key(&p)) {
@@ -521,6 +522,26 @@ pub fn env() -> Env {
     let mut e = Env { os_stores: true, temp_dir: Some(std::env::temp_dir()), ..Env::default() };
     let home = crate::winsys::known_folder_profile();
 
+    #[cfg(target_os = "macos")]
+    {
+        // пути — как в Clod Helper (claude_wipe.rs, MIT)
+        let lib = home.join("Library");
+        let c = lib.join("Application Support").join("Claude");
+        if c.is_dir() && looks_like_user_data(&c) {
+            e.desktop_dirs.push(c);
+        }
+        const ID: &str = "com.anthropic.claudefordesktop";
+        e.desktop_extra.push((Group::Logs, lib.join("Logs").join("Claude")));
+        e.desktop_extra.push((Group::Cache, lib.join("Caches").join(ID)));
+        // кэш обновлятора Squirrel (ShipIt)
+        e.desktop_extra.push((Group::Cache, lib.join("Caches").join(format!("{ID}.ShipIt"))));
+        e.desktop_extra.push((Group::Login, lib.join("HTTPStorages").join(ID)));
+        e.desktop_extra.push((Group::Login, lib.join("HTTPStorages").join(format!("{ID}.binarycookies"))));
+        e.desktop_extra.push((Group::Cache, lib.join("Saved Application State").join(format!("{ID}.savedState"))));
+        e.code_extra.push(lib.join("Caches").join("claude-cli-nodejs"));
+    }
+
+    #[cfg(windows)]
     {
         let l = crate::winsys::known_folder_local_appdata();
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -927,7 +948,11 @@ fn count_sessions(root: &Path) -> u32 {
 
 // ─── Очистка ────────────────────────────────────────────────────────
 
-/// Windows: ссылка или точка соединения, указывающая на папку.
+/// Windows: ссылка или точка соединения, указывающая на папку. На Mac ссылки на папку удаляются как файл.
+#[cfg(target_os = "macos")]
+fn link_to_dir(_meta: &std::fs::Metadata) -> bool { false }
+
+#[cfg(windows)]
 fn link_to_dir(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
@@ -1077,10 +1102,12 @@ fn forget_os_stores() {
     }
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 unsafe fn from_wide(p: *const u16) -> String {
     if p.is_null() {
         return String::new();
@@ -1097,6 +1124,7 @@ unsafe fn from_wide(p: *const u16) -> String {
 
 /// Ключи устройства Claude Desktop в TPM: «Claude-HwKey-device-registry-<аккаунт>[:gN]».
 /// Свой у каждого аккаунта, файлами не удаляются.
+#[cfg(windows)]
 fn tpm_keys() -> Vec<String> {
     use windows_sys::Win32::Security::Cryptography::{
         NCryptEnumKeys, NCryptFreeBuffer, NCryptFreeObject, NCryptKeyName, NCryptOpenStorageProvider,
@@ -1128,6 +1156,7 @@ fn tpm_keys() -> Vec<String> {
     out
 }
 
+#[cfg(windows)]
 fn tpm_delete(name: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Cryptography::{
         NCryptDeleteKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, MS_PLATFORM_CRYPTO_PROVIDER,
@@ -1156,6 +1185,7 @@ fn tpm_delete(name: &str) -> Result<(), String> {
 
 /// Записи Claude Code в Диспетчере учётных данных («Claude Code-credentials…»,
 /// «Claude Code-device-keys»). Обычно их нет: токен лежит в .credentials.json.
+#[cfg(windows)]
 fn credential_targets() -> Vec<String> {
     use windows_sys::Win32::Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW};
     let mut out = Vec::new();
@@ -1177,6 +1207,7 @@ fn credential_targets() -> Vec<String> {
     out
 }
 
+#[cfg(windows)]
 fn credential_delete(target: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
     let w = wide(target);
@@ -1190,6 +1221,37 @@ fn credential_delete(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+// ─── macOS: связка ключей ───────────────────────────────────────────
+// Ключей TPM на Mac нет. Записи Claude Code — в связке ключей («Claude Code-credentials…»,
+// «Claude Code-device-keys»): идут тем же путём, что записи Диспетчера учётных данных Windows.
+
+#[cfg(target_os = "macos")]
+fn tpm_keys() -> Vec<String> { Vec::new() }
+
+#[cfg(target_os = "macos")]
+fn tpm_delete(_name: &str) -> Result<(), String> { Ok(()) }
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN: [&str; 2] = ["Claude Code-credentials", "Claude Code-device-keys"];
+
+#[cfg(target_os = "macos")]
+fn credential_targets() -> Vec<String> {
+    // find-generic-password без -w не читает сам секрет — macOS ничего не спрашивает
+    let has = |s: &str| std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", s]).output().is_ok_and(|o| o.status.success());
+    KEYCHAIN.iter().filter(|s| has(s)).map(|s| s.to_string()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn credential_delete(service: &str) -> Result<(), String> {
+    // записей может быть несколько (по аккаунтам) — удаляем, пока находятся
+    for _ in 0..10 {
+        let ok = std::process::Command::new("/usr/bin/security").args(["delete-generic-password", "-s", service]).output()
+            .map(|o| o.status.success()).unwrap_or(false);
+        if !ok { return Ok(()); }
+    }
+    Err(format!("{service}: записи не кончаются"))
+}
 
 // ─── Процессы ───────────────────────────────────────────────────────
 
@@ -1239,6 +1301,41 @@ fn is_npm_cli(p: &sysinfo::Process) -> bool {
         && p.cmd().iter().any(|a| a.to_string_lossy().to_lowercase().replace('\\', "/").contains("@anthropic-ai/claude-code"))
 }
 
+/// macOS: чей это процесс (из Clod Helper, MIT).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacProc { Desktop, Helper, Cli }
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_proc(exe: &str, name: &str, code_dir: Option<&Path>, npm_cli: bool) -> Option<MacProc> {
+    if exe.contains("/Claude.app/Contents/") { return Some(MacProc::Desktop); }
+    if exe.contains("/Application Support/Claude/") { return Some(MacProc::Helper); }
+    // Claude Code вкладки Code и сервер удалённых сессий, которые запускает Desktop (~/.claude/remote/…)
+    if code_dir.is_some_and(|d| Path::new(exe).starts_with(d.join("remote"))) { return Some(MacProc::Helper); }
+    // отдельный Claude Code: npm/Homebrew (имя claude) или родной установщик (~/.local/share/claude/versions/<версия>)
+    if name == "claude" || exe.contains("/.local/share/claude/versions/") || npm_cli { return Some(MacProc::Cli); }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn processes(env: &Env) -> Procs {
+    let sys = process_list();
+    let mine = mine(&sys);
+    let mut out = Procs::default();
+    for (pid, p) in sys.processes() {
+        if !mine(p) { continue; }
+        let exe = p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+        match mac_proc(&exe, &p.name().to_string_lossy(), env.code_dir.as_deref(), is_npm_cli(p)) {
+            Some(MacProc::Desktop) => out.desktop.push(pid.as_u32()),
+            Some(MacProc::Helper) => out.helpers.push(pid.as_u32()),
+            Some(MacProc::Cli) => out.cli.push(pid.as_u32()),
+            None => {}
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
 fn processes(env: &Env) -> Procs {
     let desktop_exe = crate::claude_app::exe().map(|e| e.to_lowercase());
     let mut data: Vec<String> = env.desktop_dirs.iter().map(|d| d.to_string_lossy().to_lowercase()).collect();
@@ -1427,6 +1524,22 @@ pub fn wipe(
         crate::log!("очистка Claude: не удалось удалить {} шт.", res.failed.len());
     }
     Ok(res)
+}
+
+#[cfg(test)]
+mod mac_tests {
+    use super::*;
+
+    #[test]
+    fn mac_process_kinds() {
+        let code = Path::new("/Users/u/.claude");
+        assert_eq!(mac_proc("/Applications/Claude.app/Contents/MacOS/Claude", "Claude", Some(code), false), Some(MacProc::Desktop));
+        assert_eq!(mac_proc("/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper", "Claude Helper", Some(code), false), Some(MacProc::Desktop));
+        assert_eq!(mac_proc("/Users/u/.claude/remote/ccd-cli/2.1.0", "2.1.0", Some(code), false), Some(MacProc::Helper));
+        assert_eq!(mac_proc("/Users/u/.local/share/claude/versions/2.1.0", "2.1.0", Some(code), false), Some(MacProc::Cli));
+        assert_eq!(mac_proc("/usr/local/bin/node", "node", Some(code), true), Some(MacProc::Cli));
+        assert_eq!(mac_proc("/usr/bin/ssh", "ssh", Some(code), false), None);
+    }
 }
 
 #[cfg(test)]
@@ -1639,6 +1752,7 @@ mod tests {
     /// Настоящий TPM и Диспетчер учётных данных: создаём тестовые записи
     /// с префиксами Claude, находим их и удаляем. Ключи Claude не трогаем.
     #[test]
+    #[cfg(windows)]
     #[ignore = "пишет в TPM и Диспетчер учётных данных этого ПК (и сразу удаляет)"]
     fn os_stores_roundtrip() {
         use windows_sys::Win32::Security::Credentials::{

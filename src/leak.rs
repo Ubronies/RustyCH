@@ -19,8 +19,12 @@ pub fn check(port: u16, locked: Option<&str>, current_ip: Option<&str>) -> Vec<(
     });
 
     // как у процесса: переменная пользователя важнее машинной; имена в реестре без учёта регистра
+    #[cfg(windows)]
     let np = crate::envvar::get("NO_PROXY").or_else(|| crate::winsys::reg_str(
         windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "NO_PROXY"));
+    // macOS: launchd пользователя, иначе то, что видит этот процесс (из ~/.zshrc терминала)
+    #[cfg(target_os = "macos")]
+    let np = crate::envvar::get("NO_PROXY").or_else(|| crate::envvar::get("no_proxy")).or_else(|| std::env::var("NO_PROXY").ok());
     if let Some(h) = np.as_deref().and_then(no_proxy_leak) {
         out.push((false, format!("NO_PROXY: «{h}» — Claude Code пойдёт к Anthropic мимо моста")));
     }

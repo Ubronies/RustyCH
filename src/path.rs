@@ -1,5 +1,5 @@
 //! Как дойти до прокси, когда включён VPN. Идея из Clod Helper (bridge/src/bypass.rs, MIT):
-//! сокет привязывается к физической сетевой карте (IP_UNICAST_IF) и идёт мимо туннеля; не вышло —
+//! сокет привязывается к физической сетевой карте (Windows — IP_UNICAST_IF, macOS — IP_BOUND_IF) и идёт мимо туннеля; не вышло —
 //! параллельно обычным путём, то есть через сам VPN. Выход в интернет в обоих случаях — прокси,
 //! поэтому IP для Claude не меняется. Мимо прокси этот модуль не ходит никогда.
 use crate::route_table::{self, Bypass};
@@ -89,6 +89,13 @@ async fn bound(addrs: &[SocketAddr], index: u32) -> std::io::Result<TcpStream> {
     }
 }
 
+/// macOS: IP_BOUND_IF — сокет уходит в маршрут этого интерфейса, мимо туннеля (как в Clod Helper).
+#[cfg(target_os = "macos")]
+fn bind_to_interface(sock: &socket2::Socket, index: u32) -> std::io::Result<()> {
+    sock.bind_device_by_index_v4(std::num::NonZeroU32::new(index))
+}
+
+#[cfg(windows)]
 fn bind_to_interface(sock: &socket2::Socket, index: u32) -> std::io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};

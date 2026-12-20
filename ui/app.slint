@@ -1,6 +1,8 @@
 // RustyCH: one window, a quiet left rail and five pages. The one loud thing is the pinned IP on
 // «Обзор» and the route line under it: Claude → bridge → (VPN bypassed) → proxy → Anthropic.
 import { ScrollView } from "std-widgets.slint";
+// значки для macOS (там нет Segoe Fluent Icons): те же коды, см. assets/make_mac_icons.py
+import "assets/mac-icons.ttf";
 import { Theme } from "theme.slint";
 import { Label, Caption, Heading, Icon, Card, Link, Segmented, Toggle, Button, IconButton, Check, Pill, InfoBar, Field, Pulse } from "controls.slint";
 
@@ -402,11 +404,11 @@ component Overview inherits VerticalLayout {
                     : App.desktop-foreign ? App.desktop-note
                     : App.guard-stale ? "Обновился Claude Desktop или сменился порт — обновите"
                     : App.guard-on ? "Desktop через мост, мимо прокси к Anthropic не пройти"
-                    : "Desktop пойдёт через мост, Anthropic мимо прокси закроется. Нужно окно UAC";
+                    : "Desktop пойдёт через мост, Anthropic мимо прокси закроется. " + (Theme.mac ? "Нужен пароль администратора" : "Нужно окно UAC");
                 sub-color: App.guard-msg != "" ? Theme.red : (App.guard-on && !App.guard-stale && !App.desktop-foreign) ? Theme.secondary : Theme.orange;
                 VerticalLayout { alignment: center;
                     Button {
-                        text: App.guard-busy ? "Жду UAC…" : App.guard-stale ? "Обновить" : App.guard-on ? "Подробнее" : "Включить";
+                        text: App.guard-busy ? (Theme.mac ? "Жду пароль…" : "Жду UAC…") : App.guard-stale ? "Обновить" : App.guard-on ? "Подробнее" : "Включить";
                         primary: !App.guard-on || App.guard-stale;
                         enabled: !App.guard-busy;
                         clicked => { if App.guard-on && !App.guard-stale { App.page = 2; } else { App.guard(true); } }
@@ -416,7 +418,7 @@ component Overview inherits VerticalLayout {
             Rectangle { height: 1px; background: Theme.separator; }
             Step {
                 num: "4"; done: App.autostart-ok;
-                title: "Запуск с Windows";
+                title: Theme.mac ? "Запуск при входе в Mac" : "Запуск с Windows";
                 sub: App.autostart-note;
                 sub-color: App.autostart-ok ? Theme.secondary : Theme.orange;
                 VerticalLayout { alignment: center; Toggle { on: App.autostart; controlled: true; toggled(v) => { App.set-autostart(v); } } }
@@ -524,7 +526,7 @@ component Protection inherits VerticalLayout {
     if App.guard-stale: InfoBar {
         level: "warning";
         title: "Защиту нужно обновить";
-        detail: "Обновился Claude Desktop или сменился порт моста: правила смотрят не туда. Нужно одно окно UAC.";
+        detail: "Обновился Claude Desktop или сменился порт моста: правила смотрят не туда. " + (Theme.mac ? "Нужен пароль администратора." : "Нужно одно окно UAC.");
         action: "Обновить";
         action-enabled: !App.guard-busy;
         acted => { App.guard(true); }
@@ -535,7 +537,7 @@ component Protection inherits VerticalLayout {
             Row {
                 glyph: "\u{E9D9}";
                 title: "Проверка утечек";
-                sub: App.leak-busy ? "Проверяю мост, переменные, политику Desktop и брандмауэр…" : "Может ли Claude выйти в сеть мимо закреплённого IP.";
+                sub: App.leak-busy ? "Проверяю мост, переменные, политику Desktop и " + (Theme.mac ? "pf…" : "брандмауэр…") : "Может ли Claude выйти в сеть мимо закреплённого IP.";
                 VerticalLayout { alignment: center; Button { text: App.leak-busy ? "Проверяю…" : "Проверить"; enabled: !App.leak-busy; clicked => { App.leak-check(); } } }
             }
             if App.leaks.length > 0: VerticalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 6px;
@@ -555,7 +557,7 @@ component Protection inherits VerticalLayout {
                 sub-color: App.guard-on ? Theme.secondary : Theme.orange;
                 dot: App.guard-on && !App.guard-stale ? 0 : 1;
                 VerticalLayout { alignment: center;
-                    Button { text: App.guard-busy ? "Жду UAC…" : App.guard-on ? "Снять" : "Включить"; primary: !App.guard-on; enabled: !App.guard-busy; clicked => { App.guard(!App.guard-on); } } }
+                    Button { text: App.guard-busy ? (Theme.mac ? "Жду пароль…" : "Жду UAC…") : App.guard-on ? "Снять" : "Включить"; primary: !App.guard-on; enabled: !App.guard-busy; clicked => { App.guard(!App.guard-on); } } }
             }
             if App.guard-msg != "": HorizontalLayout { padding-left: 62px; padding-bottom: 12px; Caption { text: App.guard-msg; color: Theme.red; } }
             HorizontalLayout { padding-left: 62px; padding-right: 14px; padding-bottom: 12px;
@@ -563,8 +565,12 @@ component Protection inherits VerticalLayout {
             Rectangle { height: 1px; background: Theme.separator; }
             // folded: with the leak results open the page must still fit without scrolling
             Expander {
-                title: "Что делает это окно UAC";
-                lines: [
+                title: Theme.mac ? "Что меняется с паролем администратора" : "Что делает это окно UAC";
+                lines: Theme.mac ? [
+                    "Claude Desktop получает прокси через свою штатную политику в Managed Preferences (egressProxyUrl) и после перезапуска весь идёт через мост.",
+                    "Фильтр pf запрещает всем программам сети Anthropic (160.79.104.0/21, 2607:6bc0::/48) — мост ходит к прокси, а не к Anthropic, поэтому работает.",
+                    "Системная служба возвращает политику и pf после перезагрузки. Сайт claude.ai в браузере без прокси не откроется.",
+                ] : [
                     "Claude Desktop получает прокси через свою штатную политику в реестре (egressProxyUrl) и после перезапуска весь идёт через мост.",
                     "Брандмауэр запрещает всем программам сети Anthropic (160.79.104.0/21, 2607:6bc0::/48) — мост ходит к прокси, а не к Anthropic, поэтому работает.",
                     "Claude Desktop запрещён UDP, чтобы WebRTC не показал настоящий IP. Сайт claude.ai в браузере без прокси не откроется.",
@@ -595,8 +601,9 @@ component Protection inherits VerticalLayout {
                 sub: App.mode == 0 ? "Только Anthropic и его сборщики (Sentry, Datadog, Sift). Остальное — напрямую, быстрее." : "Всё, что приходит в мост. Локалка и внутренние адреса компании всё равно напрямую.";
                 VerticalLayout { alignment: center; Segmented { options: ["Только Claude", "Всё"]; segment-width: 112px; selected: App.mode; controlled: true; changed(i) => { App.set-mode(i); } } }
             }
-            Rectangle { height: 1px; background: Theme.separator; }
-            Row {
+            // Gemini через прокси — пока только Windows
+            if !Theme.mac: Rectangle { height: 1px; background: Theme.separator; }
+            if !Theme.mac: Row {
                 glyph: "\u{E774}";
                 title: "Gemini через прокси";
                 sub: App.gemini-note;
@@ -650,7 +657,7 @@ component Tools inherits VerticalLayout {
                 "IP, с которого Claude ходит в сеть: его держат прокси и мост",
                 "Аккаунт и подписку на стороне Anthropic",
                 "Куки claude.ai в обычном браузере: их чистите в самом браузере",
-                "Имя компьютера, Windows и железо",
+                Theme.mac ? "Имя компьютера, macOS и железо" : "Имя компьютера, Windows и железо",
             ]; }
             if App.claude-running: HorizontalLayout { padding-left: 62px; padding-bottom: 8px;
                 Caption { text: "Claude Desktop сейчас запущен — перед очисткой он закроется."; color: Theme.orange; } }
@@ -707,7 +714,7 @@ component Tools inherits VerticalLayout {
             HorizontalLayout {
                 padding: 14px; padding-top: 0px; padding-left: 62px; spacing: 10px; alignment: start;
                 if App.clod-any: Button {
-                    text: App.clod-busy ? "Очищаю…" : "Очистить следы" + (App.clod-admin ? " (Windows спросит права)" : "");
+                    text: App.clod-busy ? "Очищаю…" : "Очистить следы" + (App.clod-admin ? (Theme.mac ? " (спросит пароль)" : " (Windows спросит права)") : "");
                     glyph: "\u{E74D}";
                     enabled: !App.clod-busy && App.proxy-ok;
                     clicked => { App.clod-clean(); }
@@ -792,7 +799,7 @@ component Settings inherits VerticalLayout {
             Rectangle { height: 1px; background: Theme.separator; }
             Row {
                 glyph: "\u{E7E8}";
-                title: "Запускать вместе с Windows";
+                title: Theme.mac ? "Запускать при входе в Mac" : "Запускать вместе с Windows";
                 sub: App.autostart-note;
                 sub-color: App.autostart-ok ? Theme.secondary : Theme.orange;
                 dot: App.autostart-ok ? 0 : 1;
@@ -802,7 +809,7 @@ component Settings inherits VerticalLayout {
             Row {
                 glyph: "\u{E793}";
                 title: "Оформление";
-                VerticalLayout { alignment: center; Segmented { options: ["Как в Windows", "Светлое", "Тёмное"]; segment-width: 112px; selected: App.theme; controlled: true; changed(i) => { App.set-theme(i); } } }
+                VerticalLayout { alignment: center; Segmented { options: [Theme.mac ? "Как в macOS" : "Как в Windows", "Светлое", "Тёмное"]; segment-width: 112px; selected: App.theme; controlled: true; changed(i) => { App.set-theme(i); } } }
             }
             Rectangle { height: 1px; background: Theme.separator; }
             Row {
@@ -941,9 +948,10 @@ component About inherits Rectangle {
 export component MainWindow inherits Window {
     title: "RustyCH";
     icon: @image-url("assets/logo.png");
-    // one fixed size: every page is laid out for it
+    // one fixed size: every page is laid out for it. Lower only on a small Mac screen (pages scroll)
+    in property <length> win-height: 800px;
     width: 900px;
-    height: 800px;
+    height: win-height;
     background: Theme.backdrop;
     default-font-family: Theme.font;
 

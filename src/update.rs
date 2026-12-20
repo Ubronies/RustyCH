@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 /// Репозиторий программы на GitHub.
 pub const REPO: &str = "Ubronies/RustyCH";
 const NOT_FOUND: &str = "GitHub ответил 404";
+/// Файл программы среди файлов релиза: Windows — RustyCH.exe, macOS — RustyCH-macos.zip (бандл .app в ZIP).
+#[cfg(windows)]
+const ASSET: &str = ".exe";
+#[cfg(target_os = "macos")]
+const ASSET: &str = "-macos.zip";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
@@ -40,12 +45,13 @@ pub fn parse_release(json: &str) -> Option<Release> {
     let prefix = format!("https://github.com/{REPO}/releases/download/");
     let exe = v.get("assets")?.as_array()?.iter()
         .filter_map(|a| Some((a.get("browser_download_url")?.as_str()?, a.get("digest").and_then(|d| d.as_str()))))
-        .find(|(u, _)| u.starts_with(&prefix) && u.to_ascii_lowercase().ends_with(".exe"));
+        .find(|(u, _)| u.starts_with(&prefix) && u.to_ascii_lowercase().ends_with(ASSET));
     let (exe_url, digest) = exe.map_or((None, None), |(u, d)| (Some(u.to_string()), d.map(str::to_string)));
     Some(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), exe_url, digest })
 }
 
 /// GET по https через WinHTTP (прокси системы, редиректы сам). Тело ответа целиком; `progress(скачано, всего)`, всего = 0 — размер неизвестен.
+#[cfg(windows)]
 pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url.strip_prefix("https://").ok_or("только https")?;
@@ -88,6 +94,25 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
     }
 }
 
+/// macOS: GET по https системным curl, напрямую: HTTPS_PROXY ведёт в мост, а упавший мост не должен мешать обновлению.
+#[cfg(target_os = "macos")]
+pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") { return Err("только https".into()); }
+    let tmp = std::env::temp_dir().join(format!("rustych-get-{}-{}", std::process::id(), crate::core::unix_now()));
+    let out = std::process::Command::new("/usr/bin/curl")
+        .args(["-sSL", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "15", "--max-time", "600", "-A", "RustyCH",
+            "-H", "Accept: application/vnd.github+json", "-w", "%{http_code}", "-o"])
+        .arg(&tmp).arg(url).output().map_err(|e| format!("curl не запустился: {e}"))?;
+    let body = std::fs::read(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    if !out.status.success() { return Err(format!("нет связи с GitHub: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "200" => { progress(body.len() as u64, body.len() as u64); Ok(body) }
+        "404" => Err(NOT_FOUND.into()),
+        c => Err(format!("GitHub ответил {c}")),
+    }
+}
+
 /// Последний релиз на GitHub; `None` — релизов ещё нет (GitHub отвечает 404).
 pub fn latest() -> Result<Option<Release>, String> {
     match https_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), |_, _| {}) {
@@ -106,6 +131,13 @@ pub fn verify(bytes: &[u8], digest: &str) -> Result<(), String> {
     if got.eq_ignore_ascii_case(want) { Ok(()) } else { Err("скачанный файл не совпал с дайджестом GitHub".into()) }
 }
 
+#[cfg(target_os = "macos")]
+fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    Ok(sha2::Sha256::digest(bytes).into())
+}
+
+#[cfg(windows)]
 fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut out = [0u8; 32];
@@ -114,7 +146,31 @@ fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
     if st >= 0 { Ok(out) } else { Err(format!("SHA-256: ошибка {st:#x}")) }
 }
 
+/// macOS: `new_bytes` — ZIP с RustyCH.app. Распаковать рядом, проверить и поставить на место установленного бандла
+/// (`exe` — исполняемый файл внутри него; запущенный бандл переименовать можно).
+#[cfg(target_os = "macos")]
+pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
+    if new_bytes.len() < 64 * 1024 || !new_bytes.starts_with(b"PK") { return Err("скачался не ZIP".into()); }
+    let work = std::env::temp_dir().join(format!("rustych-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let zip = work.join("RustyCH-macos.zip");
+    std::fs::write(&zip, new_bytes).map_err(|e| e.to_string())?;
+    let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&work).status().is_ok_and(|s| s.success());
+    let app = work.join("RustyCH.app");
+    let r = if !ok || !app.join("Contents").join("MacOS").join("RustyCH").is_file() {
+        Err("в архиве нет RustyCH.app".to_string())
+    } else if !crate::install::installed_exe().exists() || std::fs::canonicalize(exe).ok() != std::fs::canonicalize(crate::install::installed_exe()).ok() {
+        Err("обновляется только установленная копия".to_string())
+    } else {
+        crate::install::put_bundle(&app)
+    };
+    let _ = std::fs::remove_dir_all(&work);
+    r
+}
+
 /// Новый exe на место `exe`: текущий → `.old` (запущенный exe переименовать можно, удалить — нет).
+#[cfg(windows)]
 pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
     // exe Windows начинается с «MZ»: страница с ошибкой вместо файла не заменит программу
     if new_bytes.len() < 64 * 1024 || !new_bytes.starts_with(b"MZ") { return Err("скачался не exe".into()); }
@@ -149,20 +205,26 @@ mod tests {
         assert!(!is_newer("junk", "0.1.0"));
     }
 
+    /// Файл программы этой системы в релизе.
+    pub(super) const NAME: &str = if cfg!(windows) { "RustyCH.exe" } else { "RustyCH-macos.zip" };
+
     #[test]
     fn release_takes_only_our_exe() {
+        // в релизе файлы обеих систем: берём свой
         let j = format!(r#"{{"tag_name":"v0.2.0","assets":[
-            {{"browser_download_url":"https://evil.example/RustyCH.exe"}},
+            {{"browser_download_url":"https://evil.example/{NAME}"}},
             {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/notes.txt"}},
-            {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/RustyCH.exe"}}]}}"#);
+            {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/RustyCH.exe"}},
+            {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/RustyCH-macos.zip"}}]}}"#);
         let r = parse_release(&j).unwrap();
         assert_eq!(r.version, "0.2.0");
-        assert_eq!(r.exe_url.as_deref(), Some(format!("https://github.com/{REPO}/releases/download/v0.2.0/RustyCH.exe").as_str()));
+        assert_eq!(r.exe_url.as_deref(), Some(format!("https://github.com/{REPO}/releases/download/v0.2.0/{NAME}").as_str()));
         assert_eq!(parse_release(r#"{"tag_name":"v0.3.0","assets":[]}"#).unwrap().exe_url, None);
         assert_eq!(parse_release("not json"), None);
     }
 
     #[test]
+    #[cfg(windows)]
     fn swap_replaces_exe_and_keeps_old() {
         let d = std::env::temp_dir().join(format!("rustych-swap-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -200,7 +262,7 @@ mod digest_tests {
     #[test]
     fn release_has_digest() {
         let j = format!(r#"{{"tag_name":"v0.2.0","assets":[
-            {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/RustyCH.exe","digest":"sha256:ab"}}]}}"#);
+            {{"browser_download_url":"https://github.com/{REPO}/releases/download/v0.2.0/{}","digest":"sha256:ab"}}]}}"#, super::tests::NAME);
         assert_eq!(parse_release(&j).unwrap().digest.as_deref(), Some("sha256:ab"));
     }
 

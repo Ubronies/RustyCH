@@ -14,7 +14,7 @@
 //!
 //! Модуль только находит интерфейс; привязку сокета делает вызывающий.
 //! Общий для моста и программы (программа подключает его через #[path]):
-//! только std и windows-sys, без других зависимостей.
+//! только std и windows-sys, без других зависимостей. macOS — разбор `netstat -rn` (тоже из Clod Helper).
 
 /// Куда ходить мимо VPN.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,58 @@ pub fn detect() -> Option<Bypass> {
     pick(&backend::default_routes())
 }
 
+/// Аппаратный адрес из колонки netstat («a0:b1:c2:3:4:5»), нижний регистр.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn link_addr(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let ok = parts.len() == 6 && parts.iter().all(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_hexdigit()));
+    ok.then(|| s.to_ascii_lowercase())
+}
+
+/// Разбор `netstat -rn -f inet` (macOS). Колонки: Destination Gateway Flags Netif.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_netstat(text: &str, index_of: impl Fn(&str) -> u32) -> Vec<DefaultRoute> {
+    // ppp не туннель: так выглядит и PPPoE домашнего провайдера.
+    const TUN: &[&str] = &["utun", "ipsec", "tun", "tap"];
+    // Строки соседей (ARP): «192.168.1.1  a0:b1:c2:d3:e4:f5  UHLWIir  en0» -
+    // аппаратный адрес шлюза из того же вывода, без второго запуска.
+    let link = |ip: &str, iface: &str| {
+        text.lines().find_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            (cols.first() == Some(&ip) && cols.get(3) == Some(&iface)).then(|| cols.get(1).and_then(|g| link_addr(g))).flatten()
+        })
+    };
+    text.lines()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let dest = *cols.first()?;
+            let whole = dest == "default" || dest == "0.0.0.0/0";
+            if !whole && !matches!(dest, "0/1" | "128.0/1" | "0.0.0.0/1" | "128.0.0.0/1") {
+                return None;
+            }
+            let gateway = cols.get(2).is_some_and(|f| f.contains('G'));
+            let next_hop = cols.get(1).map(|g| g.to_string()).unwrap_or_default();
+            let iface = (*cols.get(3)?).to_string();
+            let tunnel = TUN.iter().any(|t| iface.starts_with(t));
+            let hop_id = if gateway && !tunnel { link(&next_hop, &iface).unwrap_or_default() } else { String::new() };
+            Some(DefaultRoute {
+                index: index_of(&iface),
+                tunnel,
+                whole,
+                gateway,
+                metric: n as u32,
+                if_metric: 0,
+                next_hop,
+                hop_id,
+                iface,
+            })
+        })
+        .collect()
+}
+
 /// Строка таблицы маршрутов Windows (только /0 и /1).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct WinRow {
     index: u32,
     prefix: u8,
@@ -109,6 +160,7 @@ struct WinRow {
 }
 
 /// Поднятый адаптер Windows для разбора маршрутов.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct WinAdapter {
     index: u32,
     name: String,
@@ -120,6 +172,7 @@ struct WinAdapter {
 /// Маршруты по умолчанию Windows: строки таблицы с их адаптерами.
 /// `hop_id(номер, шлюз)` - аппаратный адрес шлюза (спрашивается только у
 /// физического выхода).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn windows_routes(rows: &[WinRow], ads: &[WinAdapter], hop_id: impl Fn(u32, std::net::Ipv4Addr) -> String) -> Vec<DefaultRoute> {
     rows.iter()
         .filter(|r| r.prefix <= 1)
@@ -147,6 +200,7 @@ fn windows_routes(rows: &[WinRow], ads: &[WinAdapter], hop_id: impl Fn(u32, std:
 
 /// Подстроки адаптеров Windows, которые точно не VPN: виртуальные машины,
 /// WSL, системные туннели Windows и наш собственный мост.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const NOT_VPN: &[&str] = &[
     "hyper-v", "vethernet", "wsl", "virtualbox", "vmware", "docker", "loopback", "bluetooth", "wi-fi direct",
     "teredo", "isatap", "6to4", "ip-https", "npcap", "kernel debug", "clod",
@@ -154,6 +208,7 @@ const NOT_VPN: &[&str] = &[
 
 /// Подстроки, по которым адаптер Windows - туннель VPN. PPPoE домашнего
 /// провайдера сюда не попадает.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const TUNNEL_HINTS: &[&str] = &[
     "vpn", "tunnel", "wintun", "tap-", "tun", "ikev2", "l2tp", "pptp", "sstp", "wireguard", "amnezia", "outline",
     "openvpn", "sing-box", "singbox", "hiddify", "nekobox", "v2ray", "xray", "clash", "mihomo", "happ", "nordlynx",
@@ -162,6 +217,7 @@ const TUNNEL_HINTS: &[&str] = &[
 
 /// Адаптер Windows - туннель VPN? ifType 53 (виртуальный) и 131 (туннель)
 /// бывают у VPN; виртуальные машины и системные туннели исключаем.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn windows_is_tunnel(name: &str, description: &str, if_type: u32) -> bool {
     let text = format!("{name} {description}").to_lowercase();
     if NOT_VPN.iter().any(|k| text.contains(k)) {
@@ -170,7 +226,29 @@ fn windows_is_tunnel(name: &str, description: &str, if_type: u32) -> bool {
     matches!(if_type, 53 | 131) || TUNNEL_HINTS.iter().any(|k| text.contains(k))
 }
 
+#[cfg(target_os = "macos")]
+mod backend {
+    use super::DefaultRoute;
 
+    unsafe extern "C" {
+        fn if_nametoindex(name: *const std::os::raw::c_char) -> std::os::raw::c_uint;
+    }
+
+    fn index_of(name: &str) -> u32 {
+        let Ok(c) = std::ffi::CString::new(name) else { return 0 };
+        // SAFETY: строка с нулём на конце живёт до конца вызова.
+        unsafe { if_nametoindex(c.as_ptr()) }
+    }
+
+    pub fn default_routes() -> Vec<DefaultRoute> {
+        let Ok(out) = std::process::Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]).output() else {
+            return Vec::new();
+        };
+        super::parse_netstat(&String::from_utf8_lossy(&out.stdout), index_of)
+    }
+}
+
+#[cfg(windows)]
 mod backend {
     use super::{DefaultRoute, WinAdapter, WinRow};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -320,6 +398,72 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── macOS: netstat (тесты из Clod Helper) ──
+    fn idx(name: &str) -> u32 {
+        match name {
+            "en0" => 6,
+            "en1" => 7,
+            _ => 20,
+        }
+    }
+
+    #[test]
+    fn happ_on_mac_keeps_wifi_as_bypass() {
+        // Туннель забирает весь интернет половинками, Wi-Fi остаётся маршрутом по умолчанию.
+        let t = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\n\
+                 0/1                198.18.0.1         UGScg               utun4\n\
+                 default            192.168.1.1        UGScg                 en0\n\
+                 127                127.0.0.1          UCS                   lo0\n\
+                 128.0/1            198.18.0.1         UGSc                utun4\n";
+        let b = pick(&parse_netstat(t, idx)).unwrap();
+        let want = Bypass {
+            index: 6,
+            iface: "en0".into(),
+            tunnel: "utun4".into(),
+            tunnel_index: 20,
+            gateway: "192.168.1.1".into(),
+            gateway_id: String::new(),
+            tunnels: 1,
+        };
+        assert_eq!(b, want);
+    }
+
+    #[test]
+    fn vpn_replacing_default_still_finds_scoped_wifi() {
+        // Туннель стал главным default, у Wi-Fi остался привязанный к нему (флаг I).
+        let t = "default            link#22            UCSg                utun3\n\
+                 default            192.168.0.1        UGScIg                en0\n";
+        assert_eq!(pick(&parse_netstat(t, idx)).unwrap().iface, "en0");
+    }
+
+    #[test]
+    fn no_tunnel_means_nothing_to_bypass() {
+        let t = "default            192.168.1.1        UGScg                 en0\n\
+                 default            10.0.0.1           UGScIg                en1\n";
+        assert_eq!(pick(&parse_netstat(t, idx)), None);
+    }
+
+    #[test]
+    fn tunnel_without_physical_exit_gives_nothing() {
+        // Только туннель: мимо него идти некуда.
+        let t = "default            link#22            UCSg                utun3\n";
+        assert_eq!(pick(&parse_netstat(t, idx)), None);
+    }
+
+    /// Mac: аппаратный адрес шлюза - из строки соседа в том же выводе netstat.
+    #[test]
+    fn mac_gateway_link_address_from_netstat() {
+        let t = "0/1                198.18.0.1         UGScg               utun4\n\
+                 default            192.168.1.1        UGScg                 en0\n\
+                 192.168.1.1/32     link#6             UCS                   en0      !\n\
+                 192.168.1.1        a0:b1:c2:3:4:5     UHLWIir               en0   1187\n";
+        let b = pick(&parse_netstat(t, idx)).unwrap();
+        assert_eq!((b.gateway.as_str(), b.gateway_id.as_str()), ("192.168.1.1", "a0:b1:c2:3:4:5"));
+        assert_eq!(link_addr("link#6"), None);
+        assert_eq!(link_addr("192.168.1.1"), None);
+    }
+
 
     /// Туннель забрал интернет половинками (0/1, 128/1) — физический выход остаётся маршрутом по умолчанию.
     #[test]
