@@ -41,8 +41,8 @@ export component Card inherits Rectangle {
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.card-stroke;
-    drop-shadow-blur: 8px;
-    drop-shadow-offset-y: 2px;
+    drop-shadow-blur: Theme.mac ? 0px : 8px;
+    drop-shadow-offset-y: Theme.mac ? 0px : 2px;
     drop-shadow-color: Theme.card-shadow;
 }
 
@@ -73,10 +73,10 @@ export component Segmented inherits Rectangle {
     opacity: enabled ? 1 : 0.45;
 
     width: segment-width * options.length + 6px;
-    height: 32px;
+    height: Theme.mac ? 26px : 32px;
     border-radius: Theme.radius-control + 2px;
-    background: Theme.control;
-    border-width: 1px;
+    background: Theme.mac ? Theme.subtle : Theme.control;
+    border-width: Theme.mac ? 0px : 1px;
     border-color: Theme.control-stroke;
 
     if root.selected >= 0: Rectangle {
@@ -85,7 +85,10 @@ export component Segmented inherits Rectangle {
         width: root.segment-width;
         height: root.height - 6px;
         border-radius: Theme.radius-control;
-        background: Theme.accent;
+        background: Theme.mac ? (Theme.dark ? #636366 : #ffffff) : Theme.accent;
+        drop-shadow-blur: Theme.mac ? 2px : 0px;
+        drop-shadow-offset-y: Theme.mac ? 0.5px : 0px;
+        drop-shadow-color: #00000030;
         animate x { duration: Theme.normal; easing: cubic-bezier(0, 0, 0, 1); }
     }
 
@@ -99,10 +102,10 @@ export component Segmented inherits Rectangle {
         property <bool> off: i < root.disabled.length && root.disabled[i];
         Text {
             text: option;
-            color: i == root.selected ? Theme.on-accent : off ? Theme.tertiary : Theme.text;
+            color: i == root.selected && !Theme.mac ? Theme.on-accent : off ? Theme.tertiary : Theme.text;
             font-family: Theme.font;
             font-size: Theme.body;
-            font-weight: i == root.selected ? 600 : 400;
+            font-weight: i == root.selected ? (Theme.mac ? 500 : 600) : 400;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -127,23 +130,28 @@ export component Toggle inherits Rectangle {
     callback toggled(bool);
 
     opacity: enabled ? 1 : 0.45;
-    width: 40px;
-    height: 20px;
-    border-radius: 10px;
+    width: Theme.mac ? 38px : 40px;
+    height: Theme.mac ? 22px : 20px;
+    border-radius: self.height / 2;
     // a disabled switch that is on is grey, not pale blue: pale blue read as "on and working"
-    background: on ? (enabled ? Theme.accent : Theme.strong-stroke) : Theme.control;
-    border-width: on ? 0 : 1px;
+    background: on ? (enabled ? Theme.accent : Theme.strong-stroke) : Theme.mac ? Theme.track : Theme.control;
+    border-width: on || Theme.mac ? 0 : 1px;
     border-color: Theme.strong-stroke;
     animate background { duration: Theme.quick; }
 
     Rectangle {
-        property <length> size: area.pressed ? 14px : area.has-hover ? 14px : 12px;
-        width: area.pressed ? 17px : self.size;
+        // Mac: a white knob 2 px in from the edge, with a soft shadow; Fluent: a small dot that grows on hover
+        property <length> size: Theme.mac ? 18px : area.pressed ? 14px : area.has-hover ? 14px : 12px;
+        property <length> inset: Theme.mac ? 2px : 4px;
+        width: area.pressed ? self.size + (Theme.mac ? 4px : 3px) : self.size;
         height: self.size;
-        x: root.on ? root.width - self.width - 4px : 4px;
+        x: root.on ? root.width - self.width - self.inset : self.inset;
         y: (root.height - self.height) / 2;
         border-radius: self.height / 2;
-        background: root.on ? Theme.on-accent : Theme.strong-stroke;
+        background: Theme.mac || root.on ? Theme.on-accent : Theme.strong-stroke;
+        drop-shadow-blur: Theme.mac ? 2px : 0px;
+        drop-shadow-offset-y: Theme.mac ? 1px : 0px;
+        drop-shadow-color: #00000040;
         animate x, width { duration: Theme.quick; easing: ease-out; }
     }
     area := TouchArea {
@@ -167,16 +175,19 @@ export component Button inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> glyph; // optional Segoe Fluent icon before the text
     callback clicked;
-    height: 32px;
-    min-width: row.preferred-width + 28px;
+    height: Theme.mac ? 24px : 32px;
+    min-width: row.preferred-width + (Theme.mac ? 24px : 28px);
     accessible-role: button;
     accessible-label: text;
     accessible-enabled: enabled;
     accessible-action-default => { if enabled { clicked(); } }
     border-radius: Theme.radius-control;
     background: primary ? (area.pressed ? Theme.accent-hover : Theme.accent) : area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : Theme.control;
-    border-width: primary ? 0 : 1px;
+    border-width: primary ? 0 : Theme.mac ? 0.5px : 1px;
     border-color: Theme.control-stroke;
+    drop-shadow-blur: Theme.mac && !Theme.dark ? 1.5px : 0px;
+    drop-shadow-offset-y: Theme.mac ? 0.5px : 0px;
+    drop-shadow-color: #00000026;
     opacity: enabled ? 1 : 0.45;
     row := HorizontalLayout {
         alignment: center;
@@ -193,7 +204,7 @@ export component Button inherits Rectangle {
             color: root.primary ? Theme.on-accent : Theme.text;
             font-family: Theme.font;
             font-size: Theme.body;
-            font-weight: root.primary ? 600 : 400;
+            font-weight: root.primary && !Theme.mac ? 600 : 400;
             vertical-alignment: center;
         }
     }
@@ -210,8 +221,8 @@ export component IconButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     callback clicked;
-    width: 32px;
-    height: 32px;
+    width: Theme.mac ? 28px : 32px;
+    height: self.width;
     border-radius: Theme.radius-control;
     background: area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : transparent;
     opacity: enabled ? 1 : 0.45;
@@ -370,11 +381,11 @@ export component Field inherits Rectangle {
     in property <length> inset: 10px; // left gap for the text, room for an icon
     callback accepted(string);
     callback edited(string);
-    height: 34px;
+    height: Theme.mac ? 26px : 34px;
     border-radius: Theme.radius-control;
-    border-width: 1px;
-    border-color: ti.has-focus ? Theme.accent : Theme.strong-stroke;
-    background: Theme.card;
+    border-width: Theme.mac && ti.has-focus ? 2px : 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.mac ? Theme.control-stroke : Theme.strong-stroke;
+    background: Theme.mac && Theme.dark ? #1c1c1e : Theme.card;
     Text {
         x: root.inset;
         text: root.placeholder;

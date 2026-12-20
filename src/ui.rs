@@ -99,8 +99,8 @@ pub fn run(hidden: bool, after: bool) {
     if let Err(e) = crate::gemini::sync(settings.gemini, settings.port) { journal::add(Level::Bad, e); }
     start_bridge();
 
-    if slint::BackendSelector::new().renderer_name("femtovg".into()).select().is_err() {
-        let _ = slint::BackendSelector::new().renderer_name("software".into()).select();
+    if backend("femtovg").select().is_err() {
+        let _ = backend("software").select();
     }
     let w = MainWindow::new().expect("окно");
     wire(&w);
@@ -147,8 +147,17 @@ fn open() {
     tray::activate();
 }
 
+fn backend(renderer: &str) -> slint::BackendSelector {
+    let b = slint::BackendSelector::new().renderer_name(renderer.into());
+    #[cfg(target_os = "macos")]
+    let b = b.with_winit_window_attributes_hook(tray::unified_titlebar);
+    b
+}
+
 fn apply_theme(w: &MainWindow) {
     let t = w.global::<Theme>();
+    #[cfg(target_os = "macos")]
+    if let Some(c) = tray::accent_color() { t.set_mac_accent(c); }
     t.set_win10(winsys::is_win10());
     t.set_mac(cfg!(target_os = "macos"));
     let dark = config::load().dark;
@@ -787,6 +796,11 @@ const NOT_READ: &str = "Настройки не прочитались, попр
 
 fn wire(w: &MainWindow) {
     let a = w.global::<App>();
+    let ww = w.as_weak();
+    a.on_drag_window(move || {
+        use slint::winit_030::WinitWindowAccessor;
+        if let Some(w) = ww.upgrade() { w.window().with_winit_window(|x| { let _ = x.drag_window(); }); }
+    });
     a.on_check_now(|| { link::send(Cmd::Check); });
     a.on_add_proxy(|text| {
         let Some(w) = win() else { return };

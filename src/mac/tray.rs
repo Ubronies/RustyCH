@@ -141,13 +141,29 @@ pub fn activate() {
     objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }
 
-/// Высота окна под экран: строка меню, Dock и заголовок окна (28 pt) съедают часть, а на 1280×800
+/// Заголовок окна как у приложений Apple: прозрачный, без надписи, содержимое уходит под него,
+/// и светофор ложится на боковую панель. Тянуть окно — за полосу сверху (App.drag-window).
+pub fn unified_titlebar(a: slint::winit_030::winit::window::WindowAttributes) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+    a.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+}
+
+/// Цвет акцента из «Системных настроек → Оформление» (синий, фиолетовый…), в sRGB.
+pub fn accent_color() -> Option<slint::Color> {
+    use objc2_app_kit::{NSColor, NSColorSpace};
+    let c = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let b = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(slint::Color::from_rgb_u8(b(c.redComponent()), b(c.greenComponent()), b(c.blueComponent())))
+}
+
+/// Высота окна под экран: строка меню и Dock съедают часть, а на 1280×800
 /// окно в 800 pt не влезало, и нижние пункты страниц уходили за край. Ниже — страницы прокручиваются.
 pub fn fit_height(want: f32) -> f32 {
     let Some(mtm) = objc2::MainThreadMarker::new() else { return want };
     // по самому низкому из экранов: на каком откроется окно, заранее не знаем (ноутбук + монитор)
     let Some(low) = objc2_app_kit::NSScreen::screens(mtm).iter().map(|s| s.visibleFrame().size.height).reduce(f64::min) else { return want };
-    let free = low as f32 - 28.0 - 8.0;
+    // заголовок окна прозрачный и лежит поверх содержимого (unified_titlebar): отдельно его не вычитаем
+    let free = low as f32 - 8.0;
     want.min(free).max(420.0)
 }
 

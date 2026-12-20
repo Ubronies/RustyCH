@@ -3,42 +3,47 @@
 
 export global Theme {
     in-out property <bool> dark: false;
+    in property <bool> win10;
+    // macOS: те же места, но цвета, размеры и формы — по гайдлайнам Apple (как «Системные настройки»)
+    in property <bool> mac;
+    in property <color> mac-accent: #007aff; // из «Оформления» macOS, см. tray::accent_color
 
     // surfaces: a soft Mica-like backdrop, white layered cards with a hairline stroke
-    out property <color> backdrop-top: dark ? #202128 : #eaf0f9;
-    out property <color> backdrop-bottom: dark ? #1b1c21 : #f4f6fa;
+    out property <color> backdrop-top: mac ? (dark ? #1e1e1e : #f5f5f7) : dark ? #202128 : #eaf0f9;
+    out property <color> backdrop-bottom: mac ? backdrop-top : dark ? #1b1c21 : #f4f6fa;
     out property <brush> backdrop: @linear-gradient(160deg, backdrop-top 0%, backdrop-bottom 60%);
-    out property <color> card: dark ? #2b2c31 : #ffffff;
-    out property <color> card-stroke: dark ? #ffffff14 : #0000000f;
+    out property <color> card: mac ? (dark ? #2c2c2e : #ffffff) : dark ? #2b2c31 : #ffffff;
+    out property <color> card-stroke: mac ? (dark ? #ffffff10 : #00000014) : dark ? #ffffff14 : #0000000f;
+    out property <color> sidebar: mac ? (dark ? #2a2a2c : #e8e8ea) : transparent; // боковая панель Mac: сплошная, как у «Настроек» без прозрачности
     out property <color> card-shadow: dark ? #00000040 : #1e3a6a14;
-    out property <color> control: dark ? #ffffff0f : #ffffffb3; // buttons, combo boxes
-    out property <color> control-stroke: dark ? #ffffff17 : #0000001a;
+    out property <color> control: mac ? (dark ? #ffffff24 : #ffffff) : dark ? #ffffff0f : #ffffffb3; // buttons, combo boxes
+    out property <color> control-stroke: mac ? (dark ? #ffffff1a : #00000030) : dark ? #ffffff17 : #0000001a;
     out property <color> subtle: dark ? #ffffff0b : #0000000a; // hover
     out property <color> subtle-pressed: dark ? #ffffff08 : #00000006;
     out property <color> track: dark ? #ffffff2e : #00000026; // slider and bar tracks
     out property <color> strong-stroke: dark ? #ffffff8a : #00000072; // radio and toggle rims
-    out property <color> separator: dark ? #ffffff14 : #00000012;
-    out property <color> selected: dark ? #ffffff0f : #0b7cbf1a; // the chosen navigation row
+    out property <color> separator: mac ? (dark ? #ffffff14 : #0000001a) : dark ? #ffffff14 : #00000012;
+    out property <color> selected: mac ? accent : dark ? #ffffff0f : #0b7cbf1a; // the chosen navigation row
 
     // text
-    out property <color> text: dark ? #ffffff : #1b1b1f;
-    out property <color> secondary: dark ? #c8c8cc : #5c5e66;
-    out property <color> tertiary: dark ? #9a9aa0 : #686b74; // >= 4.5:1 on card and backdrop
+    out property <color> text: mac ? (dark ? #f5f5f7 : #1d1d1f) : dark ? #ffffff : #1b1b1f;
+    out property <color> secondary: mac ? (dark ? #a1a1a6 : #6e6e73) : dark ? #c8c8cc : #5c5e66;
+    out property <color> tertiary: mac ? (dark ? #8d8d93 : #6e6e73) : dark ? #9a9aa0 : #686b74; // >= 4.5:1 on card and backdrop
 
     // accent and status
-    out property <color> accent: dark ? #6cd0f5 : #0b7cbf;
-    out property <color> accent-hover: dark ? #5cbfe6 : #1a8bd0;
-    out property <color> on-accent: dark ? #000000 : #ffffff;
-    out property <color> orange: dark ? #fc9d5a : #b85000; // warnings only; dark enough for text in light
-    out property <color> green: dark ? #6ccb5f : #0f7b0f;
-    out property <color> red: dark ? #ff99a4 : #c42b1c;
+    out property <color> accent: mac ? mac-accent : dark ? #6cd0f5 : #0b7cbf;
+    out property <color> accent-hover: mac ? (dark ? mac-accent.brighter(15%) : mac-accent.darker(15%)) : dark ? #5cbfe6 : #1a8bd0;
+    out property <color> on-accent: mac ? #ffffff : dark ? #000000 : #ffffff;
+    out property <color> orange: mac ? (dark ? #ff9f0a : #c25e00) : dark ? #fc9d5a : #b85000; // warnings only; dark enough for text in light
+    out property <color> green: mac ? (dark ? #30d158 : #248a3d) : dark ? #6ccb5f : #0f7b0f;
+    out property <color> red: mac ? (dark ? #ff453a : #d70015) : dark ? #ff99a4 : #c42b1c;
     out property <color> skeleton: dark ? #ffffff17 : #00000012; // loading placeholders
-    out property <float> frost: dark ? 0.04 : 0.025; // opacity of the frost-noise tile over the backdrop
-    out property <color> thumb: dark ? #454549 : #ffffff;
+    out property <float> frost: mac ? 0 : dark ? 0.04 : 0.025; // opacity of the frost-noise tile over the backdrop
+    out property <color> thumb: mac ? #ffffff : dark ? #454549 : #ffffff;
 
     // the case schematic on «Обзор»: a darker well, flat parts on it, fine hub lines; air coming
     // in is drawn cool, air going out warm
-    out property <color> case-well: dark ? #232429 : #f0f3f8;
+    out property <color> case-well: mac ? (dark ? #1e1e1e : #f5f5f7) : dark ? #232429 : #f0f3f8;
     out property <color> case-part: dark ? #393a41 : #e1e6ee;
     out property <color> case-hub: dark ? #54565e : #c3cad6;
     out property <color> cool: dark ? #7dd3fc : #0284c7;
@@ -47,22 +52,20 @@ export global Theme {
     // type (Segoe UI Variable, the Windows 11 font) and icons (Segoe Fluent Icons);
     // Windows 10 has neither: Segoe UI and Segoe MDL2 Assets (same codepoints for every glyph we use)
     // macOS: системный шрифт (пустое имя — шрифт системы по умолчанию) и «RustyCH Icons» из Fluent UI System Icons
-    in property <bool> win10;
-    in property <bool> mac;
     out property <string> font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Text";
     out property <string> display-font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Display";
     out property <string> icons: mac ? "RustyCH Icons" : win10 ? "Segoe MDL2 Assets" : "Segoe Fluent Icons";
-    out property <length> title: 28px;
-    out property <length> display: 20px; // app name, dialog titles
-    out property <length> body-strong: 14px;
+    out property <length> title: mac ? 22px : 28px;
+    out property <length> display: mac ? 17px : 20px; // app name, dialog titles
+    out property <length> body-strong: mac ? 13px : 14px;
     out property <length> body: 13px;
-    out property <length> caption: 12px;
+    out property <length> caption: mac ? 11px : 12px;
     out property <length> stat: 26px;
 
     // shape and rhythm (4 px grid)
-    out property <length> radius: 8px; // cards
-    out property <length> radius-control: 4px;
-    out property <length> pad: 18px;
+    out property <length> radius: mac ? 10px : 8px; // cards
+    out property <length> radius-control: mac ? 6px : 4px;
+    out property <length> pad: mac ? 16px : 18px;
     out property <length> gap: 12px;
 
     // motion
