@@ -10,7 +10,7 @@
 брандмауэр против утечек, очистка следов Claude. Одна программа на Rust, без установщика и рантаймов.
 
 [![Скачать для Windows](https://img.shields.io/badge/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-Windows%2010%20%7C%2011-0b7cbf?style=for-the-badge)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH.exe)
-[![Скачать для macOS](https://img.shields.io/badge/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-macOS%2011%2B-0b7cbf?style=for-the-badge)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.zip)
+[![Скачать для macOS](https://img.shields.io/badge/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-macOS%2011%2B-0b7cbf?style=for-the-badge)](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.dmg)
 ![Rust + Slint](https://img.shields.io/badge/Rust-Slint-6ccb5f?style=for-the-badge)
 
 <img src="docs/screens/overview-dark.png" width="760" alt="Обзор: закреплённый IP и путь Claude → мост → мимо VPN → прокси → Anthropic">
@@ -63,12 +63,13 @@ flowchart LR
 
 ### macOS
 
-1. Скачайте **[RustyCH-macos.zip](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.zip)** (Intel и Apple Silicon), распакуйте и запустите RustyCH.app.
-   Программа сама переедет в `~/Applications`. Значок — в строке меню.
+1. Скачайте **[RustyCH-macos.dmg](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.dmg)** (Intel и Apple Silicon), откройте и запустите RustyCH.app
+   (или [RustyCH-macos.zip](https://github.com/Ubronies/RustyCH/releases/latest/download/RustyCH-macos.zip) — то же самое в архиве).
+   Перетаскивать в «Программы» не нужно: программа сама переедет в `~/Applications`. Значок — в строке меню.
 2. Приложение не подписано сертификатом Apple, и при первом запуске macOS его не откроет.
    macOS 15 и новее: «Системные настройки → Конфиденциальность и безопасность» → внизу «Всё равно открыть» → пароль.
    macOS 14 и старше: правый клик по RustyCH.app → «Открыть» → «Открыть».
-   Или одной командой в Терминале: `xattr -dr com.apple.quarantine ~/Downloads/RustyCH.app`
+   Для zip можно одной командой в Терминале: `xattr -dr com.apple.quarantine ~/Downloads/RustyCH.app`
 3. Если Clod Helper стоит: добавьте прокси (шаг 1 на «Обзоре», кнопка «Из Clod Helper» заберёт его прокси),
    закройте Claude и нажмите «Инструменты → Следы Clod Helper → Очистить» (спросит пароль администратора).
    Его мост, агенты, защита и переменные уберутся, вместо его защиты встанет защита RustyCH, а сама программа
@@ -199,7 +200,7 @@ cargo build --release
 Для macOS нужны Rust и Command Line Tools (`xcode-select --install`):
 
 ```sh
-sh scripts/build-mac.sh          # dist/RustyCH.app и dist/RustyCH-macos.zip
+sh scripts/build-mac.sh          # dist/RustyCH.app, dist/RustyCH-macos.zip и .dmg
 ```
 
 Готовый exe — `target\release\rustych.exe`. Тесты — `cargo test`. Тесты с `--ignored` трогают настоящие данные Claude,

@@ -87,5 +87,7 @@ codesign --verify --deep --strict "$APP"
 
 rm -f dist/RustyCH-macos.zip
 ditto -c -k --keepParent "$APP" dist/RustyCH-macos.zip
-echo "готово: $APP, dist/RustyCH-macos.zip (v$VERSION)"
-shasum -a 256 dist/RustyCH-macos.zip
+# dmg — для скачивания руками (открыть и запустить RustyCH.app). Автообновление берёт zip
+sh scripts/make-dmg.sh "$APP" dist/RustyCH-macos.dmg "$VERSION"
+echo "готово: $APP, dist/RustyCH-macos.zip, dist/RustyCH-macos.dmg (v$VERSION)"
+shasum -a 256 dist/RustyCH-macos.zip dist/RustyCH-macos.dmg
