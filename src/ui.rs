@@ -59,6 +59,8 @@ thread_local! {
     static SECS: Cell<u64> = const { Cell::new(0) };
     /// сколько проверок подряд мост держит мьютекс, а снимок старый
     static HUNG: Cell<u8> = const { Cell::new(0) };
+    /// Mac: политики Desktop нет — служба защиты вот-вот вернёт её; ждём одну перепроверку, прежде чем звать «обновите».
+    static POLICY_WAIT: Cell<bool> = const { Cell::new(false) };
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
     /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
     static AUTO: Cell<Option<winsys::Auto>> = const { Cell::new(None) };
@@ -671,9 +673,19 @@ fn refresh_guard() {
         let desktop_ok = guard::policy_ours(s.port) || matches!(desktop, guard::Policy::Foreign(_));
         // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
         let stale = on && ((exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
+        // Mac: при входе macOS стирает /Library/Managed Preferences, служба защиты возвращает политику за ~10 с.
+        // Окно, открытое при входе, попадало в этот промежуток и звало «обновите» на ровном месте
+        let wiped = MAC && on && desktop == guard::Policy::None;
         // dev-сборка не спрашивает сама: её запускают для проверок
         let ask = claude_updated(on, &exe, &s) && can_update() && winsys::screen_free();
         later(move || {
+            let stale = if wiped && !POLICY_WAIT.replace(true) {
+                slint::Timer::single_shot(Duration::from_secs(20), refresh_guard);
+                false
+            } else {
+                if !wiped { POLICY_WAIT.set(false); }
+                stale
+            };
             GUARD.with(|g| { let mut g = g.borrow_mut(); (g.known, g.on, g.udp, g.verified, g.stale, g.desktop) = (true, on, udp, verified, stale, desktop); });
             AUTO.with(|a| a.set(Some(auto)));
             if let Some(w) = win() { fill(&w); }
