@@ -129,7 +129,8 @@ pub fn uninstall() {
     crate::tray::ask_running_to_quit();
     let _ = winsys::set_autostart(false);
     crate::link::stop();
-    if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
+    // агент и блок в ~/.zshenv — всегда; сами переменные снимет, только если они ведут в наш мост
+    let _ = crate::envvar::set(false, port);
     let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
     crate::config::forget_secrets();
     let _ = std::fs::remove_dir_all(crate::config::dir());

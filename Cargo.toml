@@ -1,6 +1,6 @@
 [package]
 name = "rustych"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 description = "Rusty Clod Helper: мост-прокси для Claude — один IP, обход VPN, блокировка Anthropic мимо прокси"
 license = "MIT"
@@ -40,8 +40,8 @@ aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 getrandom = "0.3"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSAppleEventDescriptor"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSAppleEventDescriptor", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSScreen"] }
 
 [build-dependencies]
 slint-build = "1.19"

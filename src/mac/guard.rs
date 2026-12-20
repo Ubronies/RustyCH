@@ -188,6 +188,8 @@ if [ -f "$DIR/guard.pf" ]; then
         [ -z "$({PFCTL} -sr 2>/dev/null)$({PFCTL} -sn 2>/dev/null)" ] && {PFCTL} -q -f /etc/pf.conf >/dev/null 2>&1
     fi
     {PFCTL} -a {ANCHOR} -f "$DIR/guard.pf" >/dev/null 2>&1
+    # прежний жетон отдать: иначе каждый запуск службы оставлял бы pf включённым лишний раз
+    [ -f "$DIR/pf.token" ] && {PFCTL} -X "$(cat "$DIR/pf.token")" >/dev/null 2>&1
     tok=$({PFCTL} -E 2>&1 | sed -n 's/^Token : //p')
     [ -n "$tok" ] && printf '%s' "$tok" > "$DIR/pf.token"
 fi
@@ -313,5 +315,7 @@ mod tests {
         assert!(r.contains("160.79.104.0/21") && r.contains("2607:6bc0::/48"));
         assert!(r.contains("block return out quick to <rustych_anthropic>"));
         assert!(restore_sh().contains(ANCHOR) && daemon_plist().contains(DAEMON_LABEL));
+        let sh = restore_sh();
+        assert!(sh.find("-X").unwrap() < sh.find(" -E ").unwrap(), "старый жетон отдаётся до нового");
     }
 }

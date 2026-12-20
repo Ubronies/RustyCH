@@ -51,16 +51,23 @@ pub fn apply_env(pairs: &[String]) -> i32 {
     code
 }
 
-/// Текст ~/.zshrc без нашего блока; с `add` — с блоком в конце.
-fn with_block(text: &str, add: Option<&str>) -> String {
+/// Текст без блока `begin`…`end`. None — начало есть, а конца нет (правили руками): тогда файл не трогаем,
+/// иначе ушло бы всё до конца файла.
+pub fn strip_block(text: &str, begin: &str, end: &str) -> Option<String> {
     let mut out = String::new();
     let mut inside = false;
     for line in text.lines() {
-        if line.trim() == BEGIN { inside = true; continue; }
-        if inside { if line.trim() == END { inside = false; } continue; }
+        if line.trim() == begin { inside = true; continue; }
+        if inside { if line.trim() == end { inside = false; } continue; }
         out.push_str(line);
         out.push('\n');
     }
+    (!inside).then_some(out)
+}
+
+/// Текст ~/.zshenv без нашего блока; с `add` — с блоком в конце. None — блок без конца, не трогаем.
+fn with_block(text: &str, add: Option<&str>) -> Option<String> {
+    let mut out = strip_block(text, BEGIN, END)?;
     if let Some(u) = add {
         if !out.is_empty() && !out.ends_with("\n\n") { out.push('\n'); }
         out.push_str(BEGIN);
@@ -69,12 +76,14 @@ fn with_block(text: &str, add: Option<&str>) -> String {
         out.push_str(END);
         out.push('\n');
     }
-    out
+    Some(out)
 }
 
 pub fn set(on: bool, port: u16) -> Result<(), String> {
     let u = url(port);
-    for n in names() {
+    // чужой HTTPS_PROXY (Clod Helper, свой прокси) при выключении не трогаем — только агент и блок
+    let mine = on || ours(port);
+    for n in names().filter(|_| mine) {
         let (ok, out) = if on { launchctl(&["setenv", &n, &u]) } else { launchctl(&["unsetenv", &n]) };
         if !ok { return Err(format!("Не удалось записать {n}: {}", out.trim())); }
     }
@@ -90,10 +99,10 @@ pub fn set(on: bool, port: u16) -> Result<(), String> {
     }
     // блок первых сборок в ~/.zshrc — убрать (с ним новый блок в zshenv перекрывался бы старым портом)
     let rc = zshrc();
-    if let Ok(old) = std::fs::read_to_string(&rc) && old.contains(BEGIN) { let _ = std::fs::write(&rc, with_block(&old, None)); }
+    if let Ok(old) = std::fs::read_to_string(&rc) && old.contains(BEGIN) && let Some(new) = with_block(&old, None) { let _ = std::fs::write(&rc, new); }
     let env = zshenv();
     let old = std::fs::read_to_string(&env).unwrap_or_default();
-    let new = with_block(&old, on.then_some(u.as_str()));
+    let new = with_block(&old, on.then_some(u.as_str())).ok_or("В ~/.zshenv блок RustyCH без строки конца — поправьте файл руками")?;
     if new != old {
         std::fs::write(&env, new).map_err(|e| format!("~/.zshenv не записался: {e}"))?;
     }
@@ -107,12 +116,15 @@ mod tests {
     #[test]
     fn zshrc_block_is_added_once_and_removed_cleanly() {
         let mine = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
-        let on = with_block(mine, Some("http://127.0.0.1:1488"));
+        let on = with_block(mine, Some("http://127.0.0.1:1488")).unwrap();
         assert!(on.starts_with(mine) && on.contains("export https_proxy=\"http://127.0.0.1:1488\""));
-        assert_eq!(with_block(&on, Some("http://127.0.0.1:1488")), on, "второй раз блок не дублируется");
-        let moved = with_block(&on, Some("http://127.0.0.1:2000"));
+        assert_eq!(with_block(&on, Some("http://127.0.0.1:1488")).unwrap(), on, "второй раз блок не дублируется");
+        let moved = with_block(&on, Some("http://127.0.0.1:2000")).unwrap();
         assert!(!moved.contains("1488") && moved.matches(BEGIN).count() == 1);
-        assert_eq!(with_block(&on, None).trim_end(), mine.trim_end());
+        assert_eq!(with_block(&on, None).unwrap().trim_end(), mine.trim_end());
+        // начало без конца: файл не трогаем, а не стираем всё после метки
+        let broken = format!("{BEGIN}\nexport X=1\nalias ll='ls -l'\n");
+        assert!(with_block(&broken, None).is_none());
     }
 
     #[test]

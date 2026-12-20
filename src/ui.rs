@@ -137,6 +137,8 @@ fn open() {
     let Some(w) = win() else { return };
     CAN_IMPORT.with(|c| *c.borrow_mut() = None);
     fill(&w);
+    #[cfg(target_os = "macos")]
+    w.set_win_height(tray::fit_height(800.0));
     let _ = w.show();
     w.window().set_minimized(false);
     #[cfg(target_os = "macos")]

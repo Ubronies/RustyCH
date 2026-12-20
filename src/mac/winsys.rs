@@ -11,10 +11,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Совместимость с Windows-версией (там UTF-16 для WinAPI); на Mac не нужна, оставлена для общих вызовов.
-#[allow(dead_code)]
-pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
 /// Название страны по-русски. shortcut: без таблицы стран — английское название из ответа сервиса.
 pub fn country_name(_code: &str) -> Option<String> { None }
 

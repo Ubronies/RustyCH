@@ -94,13 +94,13 @@ pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8
     }
 }
 
-/// macOS: GET по https системным curl (прокси системы он не берёт — как и мост, ходит напрямую).
+/// macOS: GET по https системным curl, напрямую: HTTPS_PROXY ведёт в мост, а упавший мост не должен мешать обновлению.
 #[cfg(target_os = "macos")]
 pub fn https_get(url: &str, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") { return Err("только https".into()); }
     let tmp = std::env::temp_dir().join(format!("rustych-get-{}-{}", std::process::id(), crate::core::unix_now()));
     let out = std::process::Command::new("/usr/bin/curl")
-        .args(["-sSL", "--proto", "=https", "--connect-timeout", "15", "--max-time", "600", "-A", "RustyCH",
+        .args(["-sSL", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "15", "--max-time", "600", "-A", "RustyCH",
             "-H", "Accept: application/vnd.github+json", "-w", "%{http_code}", "-o"])
         .arg(&tmp).arg(url).output().map_err(|e| format!("curl не запустился: {e}"))?;
     let body = std::fs::read(&tmp).unwrap_or_default();

@@ -6,8 +6,8 @@
 //! - HTTPS_PROXY на его мост (launchctl и блок в ~/.zshenv, у старых версий — в ~/.zshrc) — переключаем на RustyCH;
 //! - его папки настроек (там пароли прокси) — только когда прокси уже есть в RustyCH;
 //! - саму программу Clod Helper.app — в Корзину: она запускается при входе (SMAppService, агент
-//!   `ru.iimperium.clodhelper.autostart` внутри бандла) и сама ставит свой мост обратно. Агент из бандла в Корзине
-//!   убираем, чтобы macOS не запускала программу и оттуда.
+//!   `ru.iimperium.clodhelper.autostart` внутри бандла) и сама ставит свой мост обратно. Этот агент выключаем
+//!   (`launchctl disable`), чтобы macOS не запускала программу и из Корзины; бандл не трогаем — подпись цела.
 use crate::winsys::{self, launchctl};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -118,17 +118,8 @@ pub fn clean(port: u16) -> Result<Found, String> {
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     }
     for rc in zsh_files() {
-    if let Ok(t) = std::fs::read_to_string(&rc) && t.contains(ZSH_BEGIN) {
-        let mut out = String::new();
-        let mut inside = false;
-        for line in t.lines() {
-            if line.trim() == ZSH_BEGIN { inside = true; continue; }
-            if inside { if line.trim() == ZSH_END { inside = false; } continue; }
-            out.push_str(line);
-            out.push('\n');
-        }
-        let _ = std::fs::write(&rc, out);
-    }
+        if let Ok(t) = std::fs::read_to_string(&rc) && t.contains(ZSH_BEGIN)
+            && let Some(out) = crate::envvar::strip_block(&t, ZSH_BEGIN, ZSH_END) { let _ = std::fs::write(&rc, out); }
     }
     if env_is_clod() {
         // NO_PROXY и NODE_USE_ENV_PROXY Clod Helper ставил вместе с прокси — его NO_PROXY не наш, убираем
@@ -170,7 +161,11 @@ pub fn clean_elevated(port: Option<u16>) -> i32 {
 pub fn uninstall_program() -> Result<(), String> {
     let trash = winsys::home().join(".Trash");
     let _ = std::fs::create_dir_all(&trash);
-    let _ = launchctl(&["bootout", &format!("{}/{AUTOSTART}", winsys::gui_domain())]);
+    // автозапуск выключаем в launchd (запомнит и после перезагрузки), а не правкой бандла: изменённый бандл
+    // не прошёл бы проверку подписи, и вернуть Clod Helper из Корзины было бы нельзя
+    let job = format!("{}/{AUTOSTART}", winsys::gui_domain());
+    let _ = launchctl(&["bootout", &job]);
+    let _ = launchctl(&["disable", &job]);
     for pid in pids() {
         // SAFETY: pid — процесс Clod Helper этого пользователя
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -185,8 +180,6 @@ pub fn uninstall_program() -> Result<(), String> {
                 return Err(format!("Clod Helper.app не убрался в Корзину ({}): перетащите его туда сами", app.display()));
             }
         }
-        // агент автозапуска внутри бандла: без него macOS не запустит программу и из Корзины
-        let _ = std::fs::remove_dir_all(to.join("Contents").join("Library").join("LaunchAgents"));
     }
     Ok(())
 }

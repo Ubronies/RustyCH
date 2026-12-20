@@ -141,6 +141,15 @@ pub fn activate() {
     objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }
 
+/// Высота окна под экран: строка меню, Dock и заголовок окна (28 pt) съедают часть, а на 1280×800
+/// окно в 800 pt не влезало, и нижние пункты страниц уходили за край. Ниже — страницы прокручиваются.
+pub fn fit_height(want: f32) -> f32 {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return want };
+    let Some(screen) = objc2_app_kit::NSScreen::mainScreen(mtm) else { return want };
+    let free = screen.visibleFrame().size.height as f32 - 28.0 - 8.0;
+    want.min(free).max(420.0)
+}
+
 fn create() {
     handle_reopen();
     let menu = Menu::new();
@@ -153,10 +162,6 @@ fn create() {
         Err(e) => crate::journal::add(crate::journal::Level::Bad, format!("Значок в строке меню не появился: {e}")),
     }
 }
-
-/// Строка меню на Mac светлая или тёмная по оформлению — точка состояния видна на обеих.
-#[allow(dead_code)]
-pub fn light_taskbar() -> bool { !crate::winsys::system_dark() }
 
 /// Размер значка в пикселях: 22 pt строки меню на Retina.
 pub fn icon_size() -> i32 { 44 }

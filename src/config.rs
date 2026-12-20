@@ -175,10 +175,13 @@ pub fn unseal(stored: &str) -> Option<String> {
 }
 
 
-// ─── macOS: ключ в Keychain ──────────────────────────────────────
-// Аналог DPAPI: случайный ключ AES-256 лежит в связке ключей пользователя (запись «RustyCH»),
-// строки прокси шифруются им (AES-256-GCM) и хранятся в settings.json как «kc:<base64>».
-// Расшифровать их может только этот пользователь на этом Mac.
+// ─── macOS: ключ в файле ─────────────────────────────────────────
+// Случайный ключ AES-256 лежит в файле `settings.key` (права 0600) в папке настроек, строки прокси
+// шифруются им (AES-256-GCM) и хранятся в settings.json как «kc:<base64>».
+// Не в Связке ключей: она пускает к записи только программу с той же подписью (cdhash), а у RustyCH без
+// сертификата Apple подпись своя у каждой сборки, у копии моста она и вовсе недействительна (Info.plist
+// остался в бандле). Мост не мог прочесть ключ и видел пустой список прокси, а после обновления то же
+// случилось бы с окном. Ключ 0.5.4 из Связки окно один раз переносит в файл.
 
 #[cfg(target_os = "macos")]
 const PREFIX: &str = "kc:";
@@ -187,48 +190,62 @@ const KC_SERVICE: &str = "RustyCH";
 #[cfg(target_os = "macos")]
 const KC_ACCOUNT: &str = "settings-key";
 
-/// В тестах — ключ в памяти: тесты не трогают настоящую связку ключей.
+#[cfg(target_os = "macos")]
+fn key_file() -> PathBuf { dir().join("settings.key") }
+
+#[cfg(target_os = "macos")]
+fn read_key(p: &std::path::Path) -> Option<[u8; 32]> { <[u8; 32]>::try_from(std::fs::read(p).ok()?.as_slice()).ok() }
+
+/// Записать ключ: сразу с правами 0600, через временный файл (мост не прочтёт половину).
+#[cfg(target_os = "macos")]
+fn write_key(p: &std::path::Path, key: &[u8; 32]) -> Option<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(p.parent()?).ok()?;
+    let tmp = p.with_extension("key.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).ok()?;
+    f.write_all(key).ok()?;
+    f.sync_all().ok()?;
+    std::fs::rename(&tmp, p).ok()
+}
+
+/// В тестах — ключ в памяти: тесты не трогают настоящую папку настроек.
 #[cfg(all(target_os = "macos", test))]
 fn kc_key(_create: bool) -> Option<[u8; 32]> { Some([7; 32]) }
 
-/// Ключ из Keychain; нет — создать (create = true).
+/// Ключ из файла; нет — перенести из Связки ключей (0.5.4) или создать (create = true).
 #[cfg(all(target_os = "macos", not(test)))]
 fn kc_key(create: bool) -> Option<[u8; 32]> {
-    use security_framework::passwords::get_generic_password;
     static KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
     let mut k = KEY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = *k { return Some(v); }
-    let got = get_generic_password(KC_SERVICE, KC_ACCOUNT).ok().and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-    let v = match got {
+    let p = key_file();
+    let v = match read_key(&p) {
         Some(v) => v,
-        None if create => {
-            let mut v = [0u8; 32];
-            getrandom::fill(&mut v).ok()?;
-            kc_create(&v)?;
-            // прочесть обратно: ключ точно лёг тот, которым будем шифровать
-            let back = get_generic_password(KC_SERVICE, KC_ACCOUNT).ok()?;
-            (back.as_slice() == v).then_some(v)?
+        None => {
+            // Связку спрашивает только окно (из бандла): у копии моста подпись недействительна,
+            // macOS ей откажет или покажет окно с паролем без программы на экране
+            let old = crate::install::own_bundle().and_then(|_| {
+                security_framework::passwords::get_generic_password(KC_SERVICE, KC_ACCOUNT).ok()
+                    .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            });
+            let v = match old {
+                Some(v) => v,
+                None if create => { let mut v = [0u8; 32]; getrandom::fill(&mut v).ok()?; v }
+                None => return None,
+            };
+            write_key(&p, &v)?;
+            // ключ перенесён: старая запись больше не нужна, мост пусть перечитает прокси
+            if old.is_some() {
+                let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT);
+                crate::link::send(crate::link::Cmd::Reload);
+            }
+            v
         }
-        None => return None,
     };
     *k = Some(v);
     Some(v)
-}
-
-/// Записать ключ доступным всем программам этого пользователя (`-A`), без вопросов. С обычным доступом
-/// «только создавшей программе» macOS после каждого обновления (новая подпись) спрашивала бы пароль входа,
-/// а откажи в нём — мост не прочёл бы прокси, и Claude остался бы без сети. Ключ — через stdin `security -i`,
-/// не в аргументах: их видят все процессы. Байты ключа — hex (`-X`).
-#[cfg(all(target_os = "macos", not(test)))]
-fn kc_create(key: &[u8; 32]) -> Option<()> {
-    use std::io::Write;
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let mut child = std::process::Command::new("/usr/bin/security").arg("-i")
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .spawn().ok()?;
-    let cmd = format!("add-generic-password -U -A -s {KC_SERVICE} -a {KC_ACCOUNT} -l RustyCH -X {hex}\n");
-    child.stdin.take()?.write_all(cmd.as_bytes()).ok()?;
-    child.wait().ok()?.success().then_some(())
 }
 
 #[cfg(target_os = "macos")]
@@ -258,9 +275,12 @@ pub fn unseal(stored: &str) -> Option<String> {
     String::from_utf8(pt).ok()
 }
 
-/// При удалении программы: убрать ключ из Keychain (на Windows ключи DPAPI убирать не нужно).
+/// При удалении программы: убрать ключ (файл и запись 0.5.4 в Связке ключей; на Windows ключи DPAPI убирать не нужно).
 #[cfg(target_os = "macos")]
-pub fn forget_secrets() { let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT); }
+pub fn forget_secrets() {
+    let _ = std::fs::remove_file(key_file());
+    let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT);
+}
 
 /// Прокси из Clod Helper (%APPDATA%\Clod Helper\settings.json): основной, его резервы, потом прочие.
 pub fn clod_helper_proxies() -> Vec<String> {
@@ -303,6 +323,20 @@ mod tests {
         let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).collect();
         assert_eq!(kept.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn key_file_is_private_and_roundtrips() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("rustych-key-{}", std::process::id())).join("settings.key");
+        assert!(read_key(&p).is_none());
+        write_key(&p, &[9; 32]).unwrap();
+        assert_eq!(read_key(&p), Some([9; 32]));
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&p, b"short").unwrap();
+        assert!(read_key(&p).is_none(), "обрезанный файл — не ключ");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
