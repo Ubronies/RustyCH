@@ -118,6 +118,14 @@ pub fn run(hidden: bool, after: bool) {
     let w = MainWindow::new().expect("окно");
     wire(&w);
     w.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    use slint::winit_030::WinitWindowAccessor;
+    // система сменила тему (сама к вечеру или в настройках) — окно следом
+    w.window().on_winit_window_event(|_, e| {
+        if matches!(e, slint::winit_030::winit::event::WindowEvent::ThemeChanged(_)) {
+            slint::Timer::single_shot(Duration::ZERO, || if let Some(w) = win() { apply_theme(&w) });
+        }
+        slint::winit_030::EventResult::Propagate
+    });
     WIN.with(|c| *c.borrow_mut() = Some(w.clone_strong()));
     apply_theme(&w);
     tray::install(on_cmd);
@@ -152,6 +160,7 @@ fn on_cmd(cmd: TrayCmd) {
 fn open() {
     let Some(w) = win() else { return };
     CAN_IMPORT.with(|c| *c.borrow_mut() = None);
+    apply_theme(&w); // пока окна не было, система могла сменить тему
     fill(&w);
     #[cfg(target_os = "macos")]
     w.set_win_height(tray::fit_height(800.0));
@@ -162,13 +171,22 @@ fn open() {
 }
 
 fn backend(renderer: &str) -> slint::BackendSelector {
-    let b = slint::BackendSelector::new().renderer_name(renderer.into());
-    #[cfg(target_os = "macos")]
-    let b = b.with_winit_window_attributes_hook(tray::unified_titlebar);
-    b
+    slint::BackendSelector::new().renderer_name(renderer.into()).with_winit_window_attributes_hook(|a| {
+        let a = a.with_theme(title_theme());
+        #[cfg(target_os = "macos")]
+        let a = tray::unified_titlebar(a);
+        a
+    })
+}
+
+/// Заголовок окна рисует система: сказать ей, какую тему выбрали. None — как в системе.
+fn title_theme() -> Option<slint::winit_030::winit::window::Theme> {
+    use slint::winit_030::winit::window::Theme;
+    config::load().dark.map(|d| if d { Theme::Dark } else { Theme::Light })
 }
 
 fn apply_theme(w: &MainWindow) {
+    use slint::winit_030::WinitWindowAccessor;
     let t = w.global::<Theme>();
     #[cfg(target_os = "macos")]
     if let Some(c) = tray::accent_color() { t.set_mac_accent(c); }
@@ -176,7 +194,9 @@ fn apply_theme(w: &MainWindow) {
     t.set_mac(cfg!(target_os = "macos"));
     let dark = config::load().dark;
     t.set_dark(dark.unwrap_or_else(winsys::system_dark));
+    t.set_still(winsys::still());
     w.global::<App>().set_theme(match dark { None => 0, Some(false) => 1, Some(true) => 2 });
+    w.window().with_winit_window(|x| x.set_theme(title_theme()));
 }
 
 /// Прокси в профилях программ по действию человека, фоном. `gemini` — открытый Gemini закрыть и открыть снова (до 5 с).
@@ -387,7 +407,7 @@ fn tick() {
     let env_ok = ENV.with(|e| e.borrow().0);
     // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
     let st = status(sn.as_ref(), s.upstreams().len(), &g, env_ok);
-    let icon = match st.level { 0 => State::Good, 1 => State::Warn, _ => State::Bad }; // 3 — прокси нет, Claude без сети
+    let icon = match st.level { 0 => State::Good, 2 => State::Bad, _ => State::Warn }; // 3 — прокси ещё не задан: не авария, но зайти надо
     let shown = Some((icon, st.headline.clone()));
     if LAST_TRAY.with(|l| l.replace(shown.clone())) != shown {
         tray::set_status(trayicon::render(icon, tray::icon_size()), &format!("RustyCH: {}", st.headline));

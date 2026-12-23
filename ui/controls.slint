@@ -67,10 +67,29 @@ export component Card inherits Rectangle {
     drop-shadow-color: Theme.card-shadow;
 }
 
+// Shows and hides its content by growing and shrinking. Caught half-way, it turns back from where it is
+// (a spring keeps its speed). While closed the content is clipped to nothing: Tab and screen readers skip it.
+export component Reveal inherits Rectangle {
+    in property <bool> open;
+    height: open ? inner.preferred-height : 0px;
+    opacity: open ? 1 : 0;
+    visible: open || self.height > 0;
+    animate height { duration: Theme.normal; easing: spring; }
+    animate opacity { duration: Theme.quick; easing: ease-out; }
+    Rectangle {
+        // wider than the content: focus frames and card shadows stick out at the sides
+        x: -12px; width: root.width + 24px; clip: true;
+        inner := VerticalLayout {
+            x: 12px; y: 0; width: root.width; height: self.preferred-height;
+            @children
+        }
+    }
+}
+
 export component Link inherits Text {
     in property <bool> enabled: true;
     callback clicked;
-    color: !enabled ? Theme.tertiary : area.has-hover ? Theme.accent-hover : Theme.link;
+    color: !enabled ? Theme.tertiary : area.pressed ? Theme.accent-pressed : area.has-hover ? Theme.accent-hover : Theme.link;
     font-family: Theme.font;
     font-size: Theme.body;
     accessible-role: button;
@@ -132,7 +151,7 @@ export component Segmented inherits Rectangle {
         width: root.segment-width;
         height: root.height - 6px;
         border-radius: Theme.radius-control;
-        background: i != root.selected && area.has-hover ? Theme.subtle : transparent;
+        background: i == root.selected ? transparent : area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : transparent;
         accessible-role: radio-button;
         accessible-label: option;
         accessible-checkable: true;
@@ -149,7 +168,6 @@ export component Segmented inherits Rectangle {
         }
         area := TouchArea {
             enabled: root.enabled;
-            mouse-cursor: pointer;
             clicked => { root.pick(i); }
         }
     }
@@ -209,7 +227,6 @@ export component Toggle inherits Rectangle {
     }
     area := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
         clicked => { root.flip(); }
     }
     keys := KeyFocus { enabled: root.enabled; act => { root.flip(); } }
@@ -232,7 +249,10 @@ export component Button inherits Rectangle {
     accessible-enabled: enabled;
     accessible-action-default => { if enabled { clicked(); } }
     border-radius: Theme.radius-control;
-    background: danger ? (area.pressed ? Theme.red.darker(15%) : Theme.red) : primary ? (area.pressed ? Theme.accent-hover : Theme.accent) : area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : Theme.control;
+    property <bool> hover: area.has-hover && !Theme.mac;
+    background: danger ? (area.pressed ? Theme.red.darker(25%) : hover ? Theme.red.darker(10%) : Theme.red)
+        : primary ? (area.pressed ? Theme.accent-pressed : hover ? Theme.accent-hover : Theme.accent)
+        : area.pressed ? Theme.control-pressed : hover ? Theme.control-hover : Theme.control;
     border-width: primary || danger ? 0 : Theme.mac ? 0.5px : 1px;
     border-color: Theme.control-stroke;
     drop-shadow-blur: Theme.mac && !Theme.dark ? 1.5px : 0px;
@@ -260,14 +280,23 @@ export component Button inherits Rectangle {
     }
     area := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
     keys := KeyFocus { enabled: root.enabled; act => { root.clicked(); } }
     if keys.has-focus: FocusRing { }
 }
 
-// A square ghost button with one Fluent glyph; `label` is what screen readers say.
+component Tip inherits Rectangle {
+    in property <string> text;
+    background: Theme.dark ? #3a3b40 : #ffffff;
+    border-radius: 4px; border-width: 1px; border-color: Theme.dark ? #ffffff24 : #00000024;
+    HorizontalLayout {
+        padding: 5px; padding-left: 9px; padding-right: 9px;
+        Text { text: root.text; color: Theme.text; font-family: Theme.font; font-size: Theme.caption; }
+    }
+}
+
+// A square ghost button with one Fluent glyph; `label` is its tooltip and what screen readers say.
 export component IconButton inherits Rectangle {
     in property <string> glyph;
     in property <string> label;
@@ -277,7 +306,7 @@ export component IconButton inherits Rectangle {
     width: Theme.mac ? 28px : 32px;
     height: self.width;
     border-radius: Theme.radius-control;
-    background: area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : transparent;
+    background: area.pressed ? tint.with-alpha(0.2) : area.has-hover ? tint.with-alpha(0.09) : transparent; // seen on the dark panel too
     opacity: enabled ? 1 : 0.45;
     accessible-role: button;
     accessible-label: label;
@@ -294,11 +323,11 @@ export component IconButton inherits Rectangle {
     @children
     area := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
     keys := KeyFocus { enabled: root.enabled; act => { root.clicked(); } }
     if keys.has-focus: FocusRing { tint: root.tint; }
+    Tooltip { Tip { text: root.label; } }
 }
 
 // Fluent check box with its text; a click on the text counts too.
@@ -326,7 +355,7 @@ export component Check inherits Rectangle {
             border-radius: 4px;
             border-width: root.on ? 0 : 1px;
             border-color: Theme.strong-stroke;
-            background: root.on ? (area.has-hover ? Theme.accent-hover : Theme.accent) : area.has-hover ? Theme.subtle : Theme.control;
+            background: root.on ? (area.pressed ? Theme.accent-pressed : area.has-hover ? Theme.accent-hover : Theme.accent) : area.pressed ? Theme.control-pressed : area.has-hover ? Theme.control-hover : Theme.control;
             Text {
                 text: root.on ? "\u{E73E}" : "";
                 font-family: Theme.icons;
@@ -338,7 +367,7 @@ export component Check inherits Rectangle {
         } }
         Label { text: root.label; }
     }
-    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
+    area := TouchArea { enabled: root.enabled; clicked => { root.toggled(); } }
     keys := KeyFocus { enabled: root.enabled; act => { root.toggled(); } }
     if keys.has-focus: FocusRing { }
 }

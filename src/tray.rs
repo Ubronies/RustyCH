@@ -225,8 +225,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_EXIT => send(TrayCmd::Quit),
         // NOTIFYICON_VERSION_4: событие — в младшем слове lParam
         WM_TRAY => match (l as u32) & 0xffff {
-            // NIN_SELECT (WM_USER) и NIN_KEYSELECT (WM_USER + 1)
-            0x400 | 0x401 => send(TrayCmd::Open),
+            // NIN_SELECT (WM_USER), NIN_KEYSELECT (WM_USER + 1) и щелчок по уведомлению, NIN_BALLOONUSERCLICK (WM_USER + 5)
+            0x400 | 0x401 | 0x405 => send(TrayCmd::Open),
             WM_CONTEXTMENU => unsafe { menu(h) },
             _ => {}
         },

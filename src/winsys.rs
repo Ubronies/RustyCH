@@ -231,6 +231,15 @@ pub fn is_win10() -> bool {
 /// Тёмная тема приложений в Windows (Параметры → Персонализация → Цвета).
 pub fn system_dark() -> bool { reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "AppsUseLightTheme") == Some(0) }
 
+/// «Эффекты анимации» выключены (Параметры → Специальные возможности → Визуальные эффекты).
+pub fn still() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: для этого запроса pvParam — указатель на BOOL
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    on == 0
+}
+
 pub const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
 /// Запустить `exe args` с правами администратора (окно UAC) и дождаться. `None` — отказались в UAC или не запустилось.

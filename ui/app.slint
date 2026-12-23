@@ -1,10 +1,10 @@
 // RustyCH: one window, a quiet left rail and five pages. The one loud thing is the pinned IP on
 // «Обзор» and the route line under it: Claude → bridge → (VPN bypassed) → proxy → Anthropic.
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 // значки для macOS (там нет Segoe Fluent Icons): те же коды, см. assets/make_mac_icons.py
 import "assets/mac-icons.ttf";
 import { Theme } from "theme.slint";
-import { Label, Caption, Heading, Icon, Card, Link, Segmented, Toggle, Button, IconButton, Check, Pill, InfoBar, Field, KeyFocus, FocusRing } from "controls.slint";
+import { Label, Caption, Heading, Icon, Card, Reveal, Link, Segmented, Toggle, Button, IconButton, Check, Pill, InfoBar, Field, KeyFocus, FocusRing } from "controls.slint";
 
 export { Theme }
 
@@ -172,7 +172,7 @@ component NavItem inherits Rectangle {
     callback clicked;
     height: Theme.mac ? 28px : 36px;
     border-radius: Theme.radius-control + (Theme.mac ? 0px : 2px);
-    background: active ? Theme.selected : area.has-hover ? Theme.subtle : transparent;
+    background: active ? Theme.selected : area.pressed ? Theme.subtle-pressed : area.has-hover ? Theme.subtle : transparent;
     accessible-role: tab;
     accessible-label: text;
     accessible-item-selectable: true;
@@ -199,7 +199,7 @@ component NavItem inherits Rectangle {
         // on the accent row a coloured dot gets a white rim, so red or green still reads
         if root.dot: VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.dot-color; border-width: root.active ? 1px : 0px; border-color: #ffffff; } }
     }
-    area := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    area := TouchArea { clicked => { root.clicked(); } }
     keys := KeyFocus { act => { root.clicked(); } }
     if keys.has-focus: FocusRing { radius: root.border-radius - 3px; }
 }
@@ -266,7 +266,7 @@ component Expander inherits VerticalLayout {
     in property <[string]> lines;
     in-out property <bool> open;
     Rectangle {
-        background: ta.has-hover ? Theme.subtle : transparent;
+        background: ta.pressed ? Theme.subtle-pressed : ta.has-hover ? Theme.subtle : transparent;
         accessible-role: button;
         accessible-label: root.title;
         accessible-action-default => { root.open = !root.open; }
@@ -276,13 +276,16 @@ component Expander inherits VerticalLayout {
             Label { text: root.title; horizontal-stretch: 1; }
             Caption { text: root.value; }
         }
-        ta := TouchArea { mouse-cursor: pointer; clicked => { root.open = !root.open; } }
+        ta := TouchArea { clicked => { root.open = !root.open; } }
         keys := KeyFocus { act => { root.open = !root.open; } }
         if keys.has-focus: FocusRing { }
     }
-    if open: VerticalLayout {
-        padding-left: 84px; padding-right: 16px; padding-bottom: 10px; spacing: 4px;
-        for l in root.lines: Caption { text: "– " + l; wrap: word-wrap; }
+    Reveal {
+        open: root.open;
+        VerticalLayout {
+            padding-left: 84px; padding-right: 16px; padding-bottom: 10px; spacing: 4px;
+            for l in root.lines: Caption { text: "– " + l; wrap: word-wrap; }
+        }
     }
 }
 
@@ -411,7 +414,7 @@ component Overview inherits VerticalLayout {
                 VerticalLayout { alignment: center; Rectangle {
                     width: 8px; height: 8px; border-radius: 4px; background: tone;
                     // a slow breath while Claude is offline: the one moving thing in the window
-                    opacity: App.level == 2 ? 0.7 + 0.3 * sin(animation-tick() / 1ms * 0.18deg) : 1;
+                    opacity: App.level == 2 && !Theme.still ? 0.7 + 0.3 * sin(animation-tick() / 1ms * 0.18deg) : 1;
                 } }
                 Label { text: App.headline; font-size: Theme.body-strong; color: tone; font-weight: 600; }
             }
@@ -484,109 +487,114 @@ component Overview inherits VerticalLayout {
         }
     }
 
-    if !show-steps: VerticalLayout {
-        spacing: 6px;
-        Heading { text: "Программы"; font-size: Theme.body; }
-        Card {
-            height: ap.preferred-height;
-            ap := VerticalLayout {
-                for r[i] in App.apps: VerticalLayout {
-                    if i > 0 && r.on: Rectangle { height: 1px; background: Theme.separator; }
-                    if r.on: HorizontalLayout {
-                        padding-left: 16px; padding-right: 16px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
-                        VerticalLayout { alignment: center; Dot { state: r.dot; } }
-                        Label { text: r.name; width: 130px; }
-                        Caption { text: r.short; horizontal-stretch: 1; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
-                    }
-                }
-            }
-        }
-    }
-
-    if !show-steps: VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            Heading { text: "Последние события"; font-size: Theme.body; horizontal-stretch: 1; }
-            Link { text: "Весь журнал"; vertical-alignment: center; clicked => { App.go(4); } }
-        }
-        Card {
-            height: ev.preferred-height;
-            ev := VerticalLayout {
-                padding-top: 5px; padding-bottom: 5px;
-                if App.events.length == 0: HorizontalLayout { padding: 11px; padding-left: 16px; Caption { text: "Пока тихо."; } }
-                for e[i] in App.events: VerticalLayout {
-                    if i < 3: HorizontalLayout {
-                        padding-left: 16px; padding-right: 16px; padding-top: 5px; padding-bottom: 5px; spacing: 12px;
-                        Caption { text: e.time; width: 100px; color: Theme.tertiary; vertical-alignment: center; }
-                        Label { text: e.text; horizontal-stretch: 1; overflow: elide; }
-                    }
-                }
-            }
-        }
-    }
-
-    // setup, in order: folded once everything is done
-    Card {
-        height: steps.preferred-height;
-        steps := VerticalLayout {
-            HorizontalLayout {
-                padding: 9px; padding-left: 16px; padding-right: 14px; spacing: 12px;
-                Icon { glyph: done == 4 ? "\u{E73E}" : "\u{E713}"; color: done == 4 ? Theme.green : Theme.secondary; }
-                Label { text: has-proxy && !App.checked ? "Настройка: проверяю…" : "Настройка: готово " + done + " из 4"; min-height: 32px; horizontal-stretch: 1; }
-                if ready: VerticalLayout { alignment: center; Button { text: steps-open ? "Свернуть" : "Показать"; clicked => { steps-open = !steps-open; } } }
-            }
-            if show-steps: VerticalLayout {
-                Rectangle { height: 1px; background: Theme.separator; }
-                Step {
-                    num: "1"; done: has-proxy;
-                    title: "Прокси";
-                    sub: has-proxy ? "Добавлено: " + App.proxies.length : "Вставьте строку от продавца как есть. Подходит и socks5://…";
-                    if has-proxy: VerticalLayout { alignment: center; Button { text: "Настроить"; clicked => { App.go(1); } } }
-                }
-                if !has-proxy: HorizontalLayout {
-                    padding-left: 56px; padding-right: 16px; padding-bottom: 14px; spacing: 8px;
-                    pf := Field { placeholder: "ip:порт:логин:пароль"; label: "Строка прокси"; horizontal-stretch: 1;
-                        accepted(t) => { App.add-proxy(t); if App.add-error == "" { self.text = ""; } } }
-                    Button { text: "Добавить"; primary: true; enabled: pf.text != ""; clicked => { App.add-proxy(pf.text); if App.add-error == "" { pf.text = ""; } } }
-                    if App.can-import: Button { text: "Взять из Clod Helper"; clicked => { App.import-clod(); } }
-                }
-                if !has-proxy && App.add-error != "": HorizontalLayout { padding-left: 56px; padding-bottom: 12px; Caption { text: App.add-error; color: Theme.red; } }
-                Rectangle { height: 1px; background: Theme.separator; }
-                Step {
-                    num: "2"; done: App.env-on;
-                    title: "Claude Code через мост";
-                    sub: App.env-on ? "Открытые терминалы подхватят после перезапуска"
-                        : App.env-current != "" ? "Сейчас направлен в другой прокси: " + App.env-current : "Пока Claude Code ходит мимо моста";
-                    sub-color: App.env-on || !has-proxy ? Theme.secondary : Theme.orange;
-                    VerticalLayout { alignment: center; Toggle { label: "Claude Code через мост"; on: App.env-on; controlled: true; toggled(v) => { App.env(v); } } }
-                }
-                Rectangle { height: 1px; background: Theme.separator; }
-                Step {
-                    num: "3"; done: App.guard-on && !App.guard-stale;
-                    title: "Claude Desktop и защита";
-                    sub: App.guard-msg != "" ? App.guard-msg
-                        : App.desktop-foreign ? App.desktop-note
-                        : App.guard-stale ? "Обновился Claude Desktop или сменился порт, защиту нужно обновить"
-                        : App.guard-on ? "Desktop идёт через мост, мимо прокси к Anthropic не пройти"
-                        : "Desktop пойдёт через мост, а мимо прокси к Anthropic будет не пройти. " + (Theme.mac ? "Mac спросит пароль" : "Windows спросит права");
-                    sub-color: App.guard-msg != "" ? Theme.red : !has-proxy || (App.guard-on && !App.guard-stale && !App.desktop-foreign) ? Theme.secondary : Theme.orange;
-                    VerticalLayout { alignment: center;
-                        Button {
-                            text: App.guard-busy ? (Theme.mac ? "Жду пароль…" : "Жду согласия…") : App.guard-stale ? "Обновить" : App.guard-on ? "Подробнее" : "Включить";
-                            primary: has-proxy && !App.guard-on;
-                            enabled: !App.guard-busy;
-                            clicked => { if App.guard-on && !App.guard-stale { App.go(2); } else { App.guard(true); } }
+    // setup and the daily view take turns: one folds while the other opens
+    VerticalLayout {
+        Reveal { open: !show-steps; VerticalLayout {
+            spacing: 12px; padding-bottom: 12px;
+            VerticalLayout {
+                spacing: 6px;
+                Heading { text: "Программы"; font-size: Theme.body; }
+                Card {
+                    height: ap.preferred-height;
+                    ap := VerticalLayout {
+                        for r[i] in App.apps: VerticalLayout {
+                            if i > 0 && r.on: Rectangle { height: 1px; background: Theme.separator; }
+                            if r.on: HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                                VerticalLayout { alignment: center; Dot { state: r.dot; } }
+                                Label { text: r.name; width: 130px; }
+                                Caption { text: r.short; horizontal-stretch: 1; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+                            }
                         }
                     }
                 }
-                Rectangle { height: 1px; background: Theme.separator; }
-                Step {
-                    num: "4"; done: App.autostart-ok;
-                    title: Theme.mac ? "Запуск при входе в Mac" : "Запуск с Windows";
-                    sub: App.autostart-note;
-                    sub-color: App.autostart-ok || !has-proxy ? Theme.secondary : Theme.orange;
-                    VerticalLayout { alignment: center; Toggle { label: "Запуск вместе с системой"; on: App.autostart; controlled: true; toggled(v) => { App.set-autostart(v); } } }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    Heading { text: "Последние события"; font-size: Theme.body; horizontal-stretch: 1; }
+                    Link { text: "Весь журнал"; vertical-alignment: center; clicked => { App.go(4); } }
                 }
+                Card {
+                    height: ev.preferred-height;
+                    ev := VerticalLayout {
+                        padding-top: 5px; padding-bottom: 5px;
+                        if App.events.length == 0: HorizontalLayout { padding: 11px; padding-left: 16px; Caption { text: "Пока тихо."; } }
+                        for e[i] in App.events: VerticalLayout {
+                            if i < 3: HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px; padding-top: 5px; padding-bottom: 5px; spacing: 12px;
+                                Caption { text: e.time; width: 100px; color: Theme.tertiary; vertical-alignment: center; }
+                                Label { text: e.text; horizontal-stretch: 1; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+        } }
+
+        // setup, in order: folded once everything is done
+        Card {
+            height: steps.preferred-height;
+            steps := VerticalLayout {
+                HorizontalLayout {
+                    padding: 9px; padding-left: 16px; padding-right: 14px; spacing: 12px;
+                    Icon { glyph: done == 4 ? "\u{E73E}" : "\u{E713}"; color: done == 4 ? Theme.green : Theme.secondary; }
+                    Label { text: has-proxy && !App.checked ? "Настройка: проверяю…" : "Настройка: готово " + done + " из 4"; min-height: 32px; horizontal-stretch: 1; }
+                    if ready: VerticalLayout { alignment: center; Button { text: steps-open ? "Свернуть" : "Показать"; clicked => { steps-open = !steps-open; } } }
+                }
+                Reveal { open: show-steps; VerticalLayout {
+                    Rectangle { height: 1px; background: Theme.separator; }
+                    Step {
+                        num: "1"; done: has-proxy;
+                        title: "Прокси";
+                        sub: has-proxy ? "Добавлено: " + App.proxies.length : "Вставьте строку от продавца как есть. Подходит и socks5://…";
+                        if has-proxy: VerticalLayout { alignment: center; Button { text: "Настроить"; clicked => { App.go(1); } } }
+                    }
+                    if !has-proxy: HorizontalLayout {
+                        padding-left: 56px; padding-right: 16px; padding-bottom: 14px; spacing: 8px;
+                        pf := Field { placeholder: "ip:порт:логин:пароль"; label: "Строка прокси"; horizontal-stretch: 1;
+                            accepted(t) => { App.add-proxy(t); if App.add-error == "" { self.text = ""; } } }
+                        Button { text: "Добавить"; primary: true; enabled: pf.text != ""; clicked => { App.add-proxy(pf.text); if App.add-error == "" { pf.text = ""; } } }
+                        if App.can-import: Button { text: "Взять из Clod Helper"; clicked => { App.import-clod(); } }
+                    }
+                    if !has-proxy && App.add-error != "": HorizontalLayout { padding-left: 56px; padding-bottom: 12px; Caption { text: App.add-error; color: Theme.red; } }
+                    Rectangle { height: 1px; background: Theme.separator; }
+                    Step {
+                        num: "2"; done: App.env-on;
+                        title: "Claude Code через мост";
+                        sub: App.env-on ? "Открытые терминалы подхватят после перезапуска"
+                            : App.env-current != "" ? "Сейчас направлен в другой прокси: " + App.env-current : "Пока Claude Code ходит мимо моста";
+                        sub-color: App.env-on || !has-proxy ? Theme.secondary : Theme.orange;
+                        VerticalLayout { alignment: center; Toggle { label: "Claude Code через мост"; on: App.env-on; controlled: true; toggled(v) => { App.env(v); } } }
+                    }
+                    Rectangle { height: 1px; background: Theme.separator; }
+                    Step {
+                        num: "3"; done: App.guard-on && !App.guard-stale;
+                        title: "Claude Desktop и защита";
+                        sub: App.guard-msg != "" ? App.guard-msg
+                            : App.desktop-foreign ? App.desktop-note
+                            : App.guard-stale ? "Обновился Claude Desktop или сменился порт, защиту нужно обновить"
+                            : App.guard-on ? "Desktop идёт через мост, мимо прокси к Anthropic не пройти"
+                            : "Desktop пойдёт через мост, а мимо прокси к Anthropic будет не пройти. " + (Theme.mac ? "Mac спросит пароль" : "Windows спросит права");
+                        sub-color: App.guard-msg != "" ? Theme.red : !has-proxy || (App.guard-on && !App.guard-stale && !App.desktop-foreign) ? Theme.secondary : Theme.orange;
+                        VerticalLayout { alignment: center;
+                            Button {
+                                text: App.guard-busy ? (Theme.mac ? "Жду пароль…" : "Жду согласия…") : App.guard-stale ? "Обновить" : App.guard-on ? "Подробнее" : "Включить";
+                                primary: has-proxy && !App.guard-on;
+                                enabled: !App.guard-busy;
+                                clicked => { if App.guard-on && !App.guard-stale { App.go(2); } else { App.guard(true); } }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.separator; }
+                    Step {
+                        num: "4"; done: App.autostart-ok;
+                        title: Theme.mac ? "Запуск при входе в Mac" : "Запуск с Windows";
+                        sub: App.autostart-note;
+                        sub-color: App.autostart-ok || !has-proxy ? Theme.secondary : Theme.orange;
+                        VerticalLayout { alignment: center; Toggle { label: "Запуск вместе с системой"; on: App.autostart; controlled: true; toggled(v) => { App.set-autostart(v); } } }
+                    }
+                } }
             }
         }
     }
@@ -686,13 +694,14 @@ component Proxies inherits VerticalLayout {
                     : "Закрепляется сам по первой проверке основного прокси.";
                 if !App.relock-confirm && main-ip != "" && main-ip != App.locked-ip: VerticalLayout { alignment: center; Button { text: "Сменить…"; clicked => { App.relock-confirm = true; } } }
             }
-            if App.relock-confirm && main-ip != "" && main-ip != App.locked-ip: VerticalLayout {
+            Reveal { open: App.relock-confirm && main-ip != "" && main-ip != App.locked-ip; VerticalLayout {
                 padding-left: 62px; padding-right: 14px; padding-bottom: 14px; spacing: 10px;
                 Caption { text: (App.locked-ip != "" ? "Был " + App.locked-ip + ", станет " + main-ip + ". " : "Станет " + main-ip + ". ") + "Для Anthropic это вход с нового адреса."; color: Theme.orange; }
-                HorizontalLayout { spacing: 10px; alignment: start;
-                    Button { text: "Закрепить " + main-ip; primary: true; clicked => { App.relock-confirm = false; App.relock(); } }
-                    Button { text: "Отмена"; clicked => { App.relock-confirm = false; } } }
-            }
+                HorizontalLayout {
+                    Button { text: "Отмена"; clicked => { App.relock-confirm = false; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Закрепить " + main-ip; primary: true; clicked => { App.relock-confirm = false; App.relock(); } } }
+            } }
             Rectangle { height: 1px; background: Theme.separator; }
             Row {
                 glyph: "\u{E7BA}";
@@ -719,18 +728,18 @@ component Protection inherits VerticalLayout {
                 sub: App.leak-busy ? "Проверяю мост, переменные, политику Desktop и " + (Theme.mac ? "pf…" : "брандмауэр…") : "Может ли Claude выйти в сеть мимо закреплённого IP.";
                 VerticalLayout { alignment: center; Button { text: App.leak-busy ? "Проверяю…" : "Проверить"; enabled: !App.leak-busy; clicked => { root.details = false; App.leak-check(); } } }
             }
-            if App.leaks.length > 0 && !root.details: VerticalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 4px;
+            Reveal { open: App.leaks.length > 0 && !root.details; VerticalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 4px;
                 for l in App.leaks: HorizontalLayout { spacing: 8px;
                     VerticalLayout { alignment: start; padding-top: 4px; Dot { state: l.ok ? 0 : 1; } }
                     Caption { text: l.text; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; accessible-label: (l.ok ? "Хорошо: " : "Внимание: ") + l.text; }
-                } }
+                } } }
         }
     }
     Card {
         height: g.preferred-height;
         g := VerticalLayout {
             Row {
-                glyph: "\u{E83D}";
+                glyph: Theme.shield;
                 title: "Claude Desktop и защита";
                 sub: App.guard-state;
                 sub-color: App.guard-on && !App.guard-stale ? Theme.secondary : Theme.orange;
@@ -837,10 +846,10 @@ component Tools inherits VerticalLayout {
             WipeRow { glyph: "\u{E7F4}"; title: "Claude Desktop"; sub: "Вход, id устройства, данные claude.ai, кэш" + (App.size-desktop != "" ? " · " + App.size-desktop : ""); on <=> App.wipe-desktop; enabled: !App.wipe-busy; }
             WipeRow { glyph: "\u{E756}"; title: "Claude Code"; sub: "Вход, id установки, телеметрия" + (App.size-code != "" ? " · " + App.size-code : ""); on <=> App.wipe-code; enabled: !App.wipe-busy; }
             WipeRow { glyph: "\u{E8BD}"; title: "Локальные чаты и проекты"; sub: "Переписка Code и Cowork, ~/.claude/projects" + (App.size-chats != "" ? " · " + App.size-chats : ""); on <=> App.wipe-chats; enabled: !App.wipe-busy; }
-            if App.wipe-chats: HorizontalLayout {
+            Reveal { open: App.wipe-chats; HorizontalLayout {
                 padding-left: 62px; padding-bottom: 10px; spacing: 10px;
                 Check { on: App.keep-archive; label: "Сначала сохранить чаты в ZIP в «Загрузки»"; toggled => { App.keep-archive = !App.keep-archive; } }
-            }
+            } }
             Rectangle { height: 1px; background: Theme.separator; }
             Expander { title: "Что удалится"; value: App.size-total; lines: App.wipe-gone; }
             Expander { title: "Что останется"; lines: App.wipe-kept; }
@@ -848,19 +857,21 @@ component Tools inherits VerticalLayout {
                 Caption { text: "Claude Desktop сейчас запущен — перед очисткой он закроется."; color: Theme.orange; } }
             if App.wipe-msg != "": HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; Caption { text: App.wipe-msg; color: Theme.text; } }
             HorizontalLayout {
-                padding: 14px; padding-top: 0px; padding-left: 62px; spacing: 10px; alignment: start;
+                padding: 14px; padding-top: 0px; padding-left: 62px; spacing: 10px;
                 if !App.wipe-confirm: Button {
                     text: App.wipe-busy ? "Очищаю…" : "Очистить" + (App.size-total != "" ? " · " + App.size-total : "");
                     glyph: "\u{E74D}";
                     enabled: !App.wipe-busy && (App.wipe-desktop || App.wipe-code || App.wipe-chats);
                     clicked => { App.wipe-confirm = true; }
                 }
+                // «Отмена» takes the place of «Очистить», «Удалить» is at the other edge: a double click must not delete
+                if App.wipe-confirm: Button { text: "Отмена"; clicked => { App.wipe-confirm = false; } }
+                Rectangle { horizontal-stretch: 1; }
                 if App.wipe-confirm: Button {
                     danger: true;
                     text: "Удалить " + (App.size-total != "" ? App.size-total : "выбранное") + (App.claude-running ? " и закрыть Claude" : "");
                     clicked => { App.wipe-confirm = false; App.wipe(); }
                 }
-                if App.wipe-confirm: Button { text: "Отмена"; clicked => { App.wipe-confirm = false; } }
             }
         }
     }
@@ -1050,15 +1061,20 @@ component Settings inherits VerticalLayout {
 component About inherits Rectangle {
     property <int> clicks;
     property <bool> egg;
-    background: #00000080;
-    TouchArea { clicked => { App.about-open = false; } } // щелчок мимо карточки закрывает
+    in property <float> shown; // 0…1: fades and grows in, leaves the same way
+    property <bool> open: App.about-open;
+    changed open => { if open { fs.focus(); } } // reopened before it was gone
+    background: #000000.with-alpha(0.5 * shown);
+    TouchArea { enabled: root.open; clicked => { App.about-open = false; } } // щелчок мимо карточки закрывает
     // Tab starts from the card, and after its last button comes back here instead of the page underneath
     fs := FocusScope { x: 0; width: 0px; init => { self.focus(); } }
     Rectangle {
         width: 460px; height: l.preferred-height;
         border-radius: 12px; background: Theme.card; border-width: 1px; border-color: Theme.card-stroke;
         drop-shadow-blur: 28px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000060;
-        TouchArea { } // щелчки по карточке не закрывают её
+        opacity: shown;
+        transform-scale: 0.95 + 0.05 * shown;
+        TouchArea { enabled: root.open; } // щелчки по карточке не закрывают её
         l := VerticalLayout {
             padding: 24px; spacing: 14px;
             HorizontalLayout {
@@ -1079,7 +1095,7 @@ component About inherits Rectangle {
                     alignment: center; spacing: 2px;
                     Text { text: "RustyCH"; color: Theme.text; font-family: Theme.display-font; font-size: 26px; font-weight: 700; }
                     Caption { text: "Rusty Clod Helper · версия " + App.version; }
-                    Caption { text: "Claude на одном IP — и с VPN, и без"; color: Theme.link; }
+                    Caption { text: "Claude на одном IP — и с VPN, и без"; }
                 }
             }
             if root.egg: Rectangle {
@@ -1115,10 +1131,12 @@ component About inherits Rectangle {
             HorizontalLayout {
                 HorizontalLayout {
                     spacing: 4px; horizontal-stretch: 1; alignment: start;
-                    Text { text: "Design by Rusty"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: Theme.link; vertical-alignment: center; }
+                    // ник — синим, Claude — своим оранжевым, остальное цветом темы
+                    Text { text: "Design by"; font-family: Theme.font; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                    Text { text: "Rusty"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: Theme.link; vertical-alignment: center; }
                     Text { text: "·"; font-family: Theme.font; font-size: 12px; color: Theme.tertiary; vertical-alignment: center; }
-                    // часть Claude — в его оранжевом, с крабиком
-                    Text { text: "Made with Claude"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: #D97757; vertical-alignment: center; }
+                    Text { text: "Made with"; font-family: Theme.font; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                    Text { text: "Claude"; font-family: Theme.font; font-size: 12px; font-weight: 600; color: #D97757; vertical-alignment: center; }
                     VerticalLayout { alignment: center; Image { source: @image-url("assets/crab.png"); width: 16px; height: 12px; } }
                 }
                 Button { text: "Закрыть"; primary: true; clicked => { App.about-open = false; } }
@@ -1158,7 +1176,7 @@ export component MainWindow inherits Window {
             padding: Theme.mac ? 10px : 12px; padding-top: Theme.mac ? 40px : 16px; spacing: 2px;
             HorizontalLayout {
                 padding-left: 6px; padding-bottom: Theme.mac ? 12px : 14px; spacing: 10px;
-                Mark { tint: App.level == 3 ? Theme.red : status; dot: App.level != 0; }
+                Mark { tint: App.level == 3 ? Theme.orange : status; dot: App.level != 0; }
                 VerticalLayout { alignment: center; spacing: 0px;
                     Heading { text: "RustyCH"; font-size: Theme.display; }
                     Caption { text: "Claude на одном IP"; } }
@@ -1166,7 +1184,7 @@ export component MainWindow inherits Window {
             // a dot in the rail means «go and look», never «all is well»
             NavItem { glyph: "\u{E80F}"; text: "Обзор"; tile: #007aff; active: App.page == 0; dot: App.level == 1 || App.level == 2; dot-color: status; clicked => { App.go(0); } }
             NavItem { glyph: "\u{E968}"; text: "Прокси"; tile: #34c759; active: App.page == 1; dot: App.problem == 1; dot-color: Theme.red; clicked => { App.go(1); } }
-            NavItem { glyph: "\u{E83D}"; text: "Защита"; tile: #ff9500; active: App.page == 2; dot: !App.guard-on || App.guard-stale || !App.env-on; dot-color: Theme.orange; clicked => { App.go(2); } }
+            NavItem { glyph: Theme.shield; text: "Защита"; tile: #ff9500; active: App.page == 2; dot: !App.guard-on || App.guard-stale || !App.env-on; dot-color: Theme.orange; clicked => { App.go(2); } }
             NavItem { glyph: "\u{E90F}"; text: "Инструменты"; tile: #8e8e93; active: App.page == 3; clicked => { App.go(3); } }
             NavItem { glyph: "\u{E81C}"; text: "Журнал"; tile: #af52de; active: App.page == 4; clicked => { App.go(4); } }
             Rectangle { vertical-stretch: 1; }
@@ -1187,8 +1205,14 @@ export component MainWindow inherits Window {
             }
         }
       }
-      if App.about-open: About { width: root.width; height: root.height; }
+      if App.about-open || about-shown > 0.01: About { width: root.width; height: root.height; shown: about-shown; }
     }
+    property <float> about-shown: App.about-open ? 1 : 0;
+    animate about-shown { duration: Theme.normal; easing: spring; }
+    // scroll bars are the toolkit's own: they take the theme from here
+    property <bool> dark: Theme.dark;
+    changed dark => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     property <bool> about: App.about-open;
     changed about => { if !about { keys.focus(); } }
     // Mac: полоса заголовка (28 pt) — за неё окно тянут, как за обычный заголовок

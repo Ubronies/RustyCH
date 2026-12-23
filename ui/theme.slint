@@ -6,6 +6,7 @@ export global Theme {
     in property <bool> win10;
     // macOS: те же места, но цвета, размеры и формы — по гайдлайнам Apple (как «Системные настройки»)
     in property <bool> mac;
+    in property <bool> still; // «уменьшить движение» в системе: ничего не едет и не мигает
     in property <color> mac-accent: #007aff; // из «Оформления» macOS, см. tray::accent_color
 
     // surfaces: a soft Mica-like backdrop, white layered cards with a hairline stroke
@@ -17,9 +18,12 @@ export global Theme {
     out property <color> sidebar: mac ? (dark ? #2a2a2c : #e8e8ea) : transparent; // боковая панель Mac: сплошная, как у «Настроек» без прозрачности
     out property <color> card-shadow: dark ? #00000040 : #1e3a6a14;
     out property <color> control: mac ? (dark ? #ffffff24 : #ffffff) : dark ? #ffffff0f : #ffffffb3; // buttons, combo boxes
+    // каждый шаг заметнее прошлого: покой, наведение, нажатие. У кнопок Mac наведения нет
+    out property <color> control-hover: mac ? control : dark ? #ffffff1f : #e9edf3;
+    out property <color> control-pressed: mac ? (dark ? #ffffff47 : #dcdce0) : dark ? #ffffff38 : #d6dce5;
     out property <color> control-stroke: mac ? (dark ? #ffffff1a : #00000030) : dark ? #ffffff17 : #0000001a;
     out property <color> subtle: dark ? #ffffff0b : #0000000a; // hover
-    out property <color> subtle-pressed: dark ? #ffffff08 : #00000006;
+    out property <color> subtle-pressed: dark ? #ffffff1c : #0000001a;
     out property <color> track: dark ? #ffffff2e : #00000026; // slider and bar tracks
     out property <color> strong-stroke: dark ? #ffffff8a : #00000072; // radio and toggle rims
     out property <color> separator: mac ? (dark ? #ffffff14 : #0000001a) : dark ? #ffffff14 : #00000012;
@@ -33,6 +37,7 @@ export global Theme {
     // accent and status
     out property <color> accent: mac ? mac-accent : dark ? #6cd0f5 : #0a6ca6; // dark enough for text on the backdrop
     out property <color> accent-hover: mac ? (dark ? mac-accent.brighter(15%) : mac-accent.darker(15%)) : dark ? #5cbfe6 : #0b7cbf;
+    out property <color> accent-pressed: accent.darker(20%);
     out property <color> on-accent: mac ? #ffffff : dark ? #000000 : #ffffff;
     out property <color> orange: mac ? (dark ? #ff9f0a : #b05000) : dark ? #fc9d5a : #b85000; // warnings only; dark enough for text in light
     out property <color> green: mac ? (dark ? #30d158 : #1c7430) : dark ? #6ccb5f : #0f7b0f;
@@ -56,6 +61,7 @@ export global Theme {
     out property <string> font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Text";
     out property <string> display-font: mac ? "" : win10 ? "Segoe UI" : "Segoe UI Variable Display";
     out property <string> icons: mac ? "RustyCH Icons" : win10 ? "Segoe MDL2 Assets" : "Segoe Fluent Icons";
+    out property <string> shield: mac ? "\u{E83D}" : "\u{EA18}"; // у Segoe E83D закрашен, остальные значки контурные
     out property <length> title: mac ? 22px : 28px;
     out property <length> display: mac ? 17px : 20px; // app name, dialog titles
     out property <length> body-strong: mac ? 13px : 14px;
@@ -69,6 +75,6 @@ export global Theme {
     out property <length> gap: 12px;
 
     // motion
-    out property <duration> quick: 167ms; // Fluent's fast duration
-    out property <duration> normal: 250ms;
+    out property <duration> quick: still ? 0ms : 167ms; // Fluent's fast duration
+    out property <duration> normal: still ? 0ms : 250ms;
 }

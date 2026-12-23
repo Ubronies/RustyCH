@@ -195,6 +195,17 @@ pub fn autostart_state() -> Auto {
 /// На Mac нет «Windows 10»: окно рисуется как на 11-й (скругления).
 pub fn is_win10() -> bool { false }
 
+/// «Уменьшить движение» (Системные настройки → Универсальный доступ → Дисплей).
+pub fn still() -> bool {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    // SAFETY: sharedWorkspace живёт до конца процесса, свойство есть с macOS 10.12
+    unsafe {
+        let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let on: bool = msg_send![ws, accessibilityDisplayShouldReduceMotion];
+        on
+    }
+}
+
 /// Тёмное оформление macOS (Настройки → Оформление).
 pub fn system_dark() -> bool {
     Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).output()
