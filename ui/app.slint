@@ -730,7 +730,7 @@ component Protection inherits VerticalLayout {
             }
             Reveal { open: App.leaks.length > 0 && !root.details; VerticalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 4px;
                 for l in App.leaks: HorizontalLayout { spacing: 8px;
-                    VerticalLayout { alignment: start; padding-top: 4px; Dot { state: l.ok ? 0 : 1; } }
+                    VerticalLayout { alignment: start; padding-top: Theme.mac ? 2px : 4px; Dot { state: l.ok ? 0 : 1; } }
                     Caption { text: l.text; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; accessible-label: (l.ok ? "Хорошо: " : "Внимание: ") + l.text; }
                 } } }
         }
@@ -739,7 +739,7 @@ component Protection inherits VerticalLayout {
         height: g.preferred-height;
         g := VerticalLayout {
             Row {
-                glyph: Theme.shield;
+                glyph: "\u{E83D}";
                 title: "Claude Desktop и защита";
                 sub: App.guard-state;
                 sub-color: App.guard-on && !App.guard-stale ? Theme.secondary : Theme.orange;
@@ -821,8 +821,8 @@ component WipeRow inherits HorizontalLayout {
     in property <string> sub;
     in-out property <bool> on;
     in property <bool> enabled: true;
-    padding: 12px; padding-left: 16px; spacing: 14px;
-    Rectangle { width: 32px; height: 32px; border-radius: 8px; background: Theme.subtle;
+    padding: 14px; padding-top: 11px; padding-bottom: 11px; spacing: 14px;
+    Rectangle { width: 34px; height: 34px; border-radius: 8px; background: Theme.subtle;
         Icon { glyph: root.glyph; color: root.on ? Theme.accent : Theme.secondary; } }
     VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 1px;
         Heading { text: root.title; }
@@ -1184,7 +1184,7 @@ export component MainWindow inherits Window {
             // a dot in the rail means «go and look», never «all is well»
             NavItem { glyph: "\u{E80F}"; text: "Обзор"; tile: #007aff; active: App.page == 0; dot: App.level == 1 || App.level == 2; dot-color: status; clicked => { App.go(0); } }
             NavItem { glyph: "\u{E968}"; text: "Прокси"; tile: #34c759; active: App.page == 1; dot: App.problem == 1; dot-color: Theme.red; clicked => { App.go(1); } }
-            NavItem { glyph: Theme.shield; text: "Защита"; tile: #ff9500; active: App.page == 2; dot: !App.guard-on || App.guard-stale || !App.env-on; dot-color: Theme.orange; clicked => { App.go(2); } }
+            NavItem { glyph: "\u{E83D}"; text: "Защита"; tile: #ff9500; active: App.page == 2; dot: !App.guard-on || App.guard-stale || !App.env-on; dot-color: Theme.orange; clicked => { App.go(2); } }
             NavItem { glyph: "\u{E90F}"; text: "Инструменты"; tile: #8e8e93; active: App.page == 3; clicked => { App.go(3); } }
             NavItem { glyph: "\u{E81C}"; text: "Журнал"; tile: #af52de; active: App.page == 4; clicked => { App.go(4); } }
             Rectangle { vertical-stretch: 1; }
