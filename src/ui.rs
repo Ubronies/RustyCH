@@ -54,7 +54,8 @@ thread_local! {
     static TOOLS: RefCell<ToolsInfo> = RefCell::new(ToolsInfo::default());
     static UPD: RefCell<UpdateInfo> = RefCell::new(UpdateInfo::default());
     static SNAP: RefCell<Option<Snap>> = const { RefCell::new(None) };
-    static LAST_ICON: Cell<Option<State>> = const { Cell::new(None) };
+    /// что сейчас показывает трей: значок и слова подсказки
+    static LAST_TRAY: RefCell<Option<(State, String)>> = const { RefCell::new(None) };
     static LAST_LEVEL: Cell<i32> = const { Cell::new(-1) };
     static SECS: Cell<u64> = const { Cell::new(0) };
     /// сколько проверок подряд мост держит мьютекс, а снимок старый
@@ -62,12 +63,14 @@ thread_local! {
     /// Mac: политики Desktop нет — служба защиты вот-вот вернёт её; ждём одну перепроверку, прежде чем звать «обновите».
     static POLICY_WAIT: Cell<bool> = const { Cell::new(false) };
     static CAN_IMPORT: RefCell<Option<bool>> = const { RefCell::new(None) };
+    /// удалённый прокси и его место: вернуть можно, пока открыта страница; пароль — только в памяти
+    static REMOVED: RefCell<Option<(usize, Upstream)>> = const { RefCell::new(None) };
     /// автозапуск на деле: (задача моста, ключ Run); None — ещё не проверяли
     static AUTO: Cell<Option<winsys::Auto>> = const { Cell::new(None) };
     /// кто сейчас в сети и как (раз в 5 с)
     static TRAFFIC: RefCell<traffic::Snapshot> = RefCell::new(Default::default());
-    /// сколько замеров подряд Claude Desktop, Claude Code, Gemini ходят мимо моста
-    static BYPASS: Cell<[u8; 3]> = const { Cell::new([0; 3]) };
+    /// сколько замеров подряд Claude Desktop, Claude Code, Gemini, ChatGPT ходят мимо моста
+    static BYPASS: Cell<[u8; 4]> = const { Cell::new([0; 4]) };
     /// HTTPS_PROXY пользователя (раз в 5 с, фоном: на Mac это запуск launchctl) — см. `read_env`
     static ENV: RefCell<(bool, String)> = const { RefCell::new((false, String::new())) };
 }
@@ -104,9 +107,9 @@ pub fn run(hidden: bool, after: bool) {
         std::thread::spawn(|| { let _ = winsys::set_autostart(true); later(refresh_guard); });
     }
     if after { journal::add(Level::Good, format!("RustyCH обновлён до {VERSION}")); }
-    if let Err(e) = crate::gemini::undo_pac() { journal::add(Level::Bad, e); }
-    // прокси в профиле Gemini мог пропасть (переустановка Gemini) или его выключили при открытом Gemini — доводим
-    if let Err(e) = crate::gemini::sync(settings.gemini, settings.port) { journal::add(Level::Bad, e); }
+    if let Err(e) = crate::apps::undo_pac() { journal::add(Level::Bad, e); }
+    // прокси в профиле мог пропасть (переустановка программы) или его выключили при открытой программе — доводим
+    if let Err(e) = crate::apps::sync(settings.apps(), settings.port) { journal::add(Level::Bad, e); }
     start_bridge();
 
     if backend("femtovg").select().is_err() {
@@ -176,10 +179,12 @@ fn apply_theme(w: &MainWindow) {
     w.global::<App>().set_theme(match dark { None => 0, Some(false) => 1, Some(true) => 2 });
 }
 
-/// Прокси в Gemini по действию человека: открытый Gemini закрывается и открывается снова — до 5 с, поэтому фоном.
-fn gemini_now(on: bool, port: u16) {
+/// Прокси в профилях программ по действию человека, фоном. `gemini` — открытый Gemini закрыть и открыть снова (до 5 с).
+fn apps_now(gemini: bool) {
     std::thread::spawn(move || {
-        if let Err(e) = crate::gemini::sync_now(on, port) { journal::add(Level::Bad, e); }
+        let s = config::load();
+        let sync = if gemini { crate::apps::sync_now } else { crate::apps::sync };
+        if let Err(e) = sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
         later(|| if let Some(w) = win() { fill(&w) });
     });
 }
@@ -202,30 +207,36 @@ fn restart_bridge() {
 
 // ─── состояние ───────────────────────────────────────────────────
 
-struct Status { level: i32, headline: String, detail: String }
+/// `problem` — из-за чего Claude без сети: 1 прокси молчат, 2 моста нет, 3 порт моста занят; 0 — в сети или прокси не задан.
+struct Status { level: i32, problem: i32, headline: String, detail: String }
 
 fn title(i: usize) -> String { if i == 0 { "Основной".into() } else { format!("Резерв {i}") } }
 
-fn status(snap: Option<&Snap>, proxies: usize, guard_ok: bool, env_ok: bool) -> Status {
-    let s = |level, h: &str, d: String| Status { level, headline: h.into(), detail: d };
+fn status(snap: Option<&Snap>, proxies: usize, guard: &GuardInfo, env_ok: bool) -> Status {
+    let s = |level, h: &str, d: &str| Status { level, problem: 0, headline: h.into(), detail: d.into() };
+    let offline = |problem, h: &str, d: &str| Status { problem, ..s(2, h, d) };
     if proxies == 0 {
-        return s(3, "Прокси не задан", "Начните с шага 1 ниже. До этого мост не выпускает Claude в сеть.".into());
+        return s(3, "Прокси не задан", "Начните с шага 1 ниже. До этого мост не выпускает Claude в сеть.");
     }
-    let Some(snap) = snap else {
-        return s(2, "Мост не запущен", "Claude не выходит в сеть. Перезапускаю мост…".into());
-    };
-    if let Some(e) = &snap.listen_error { return s(2, "Мост не запустился", e.clone()); }
+    let Some(snap) = snap else { return offline(2, "Claude без сети", "Мост не запущен, без него Claude не выходит в сеть.") };
+    if let Some(e) = &snap.listen_error { return offline(3, "Claude без сети", e); }
     let px = &snap.proxies;
-    if px.is_empty() || px.iter().all(|p| p.ok.is_none()) { return s(1, "Проверяю прокси…", String::new()); }
+    if px.is_empty() || px.iter().all(|p| p.ok.is_none()) { return s(1, "Проверяю прокси…", ""); }
     let usable = |i: usize| match px[i].fit { 0 => true, 1 => i == 0, _ => snap.allow_other_ip };
     if !(0..px.len()).any(|i| px[i].ok == Some(true) && usable(i)) {
-        return s(2, "Claude без сети", "Ни один прокси с закреплённым IP не отвечает. Claude ждёт, а не уходит с другого адреса.".into());
+        return offline(1, "Claude без сети", "Ни один прокси с закреплённым IP не отвечает. Claude ждёт, а не уходит с другого адреса.");
+    }
+    // что не закрыто — важнее того, через какой прокси идём
+    if !env_ok { return s(1, "Claude Code ходит мимо моста", "Включите шаг 2 ниже."); }
+    if !guard.ok() {
+        return if !guard.on { s(1, "Защита не включена", "Включите шаг 3 ниже.") }
+            else if guard.stale { s(1, "Claude выходит с одного IP, но защита устарела", "") }
+            else { s(1, "Защита стоит, но не работает", "Прямое соединение с Anthropic прошло. Подробности на странице «Защита».") };
     }
     if let Some(i) = snap.current.filter(|&i| i > 0) {
-        return s(1, "Работаю через резерв", format!("Основной прокси не отвечает, {} выходит с того же IP.", title(i).to_lowercase()));
+        return s(1, "Работаю через резерв", &format!("Основной прокси не отвечает, {} выходит с того же IP.", title(i).to_lowercase()));
     }
-    if !guard_ok || !env_ok { return s(1, "Claude на одном IP", "Осталось пройти шаги ниже.".into()); }
-    s(0, "Claude выходит с одного IP", String::new())
+    s(0, "Claude выходит с одного IP", "")
 }
 
 fn bytes(n: u64) -> String {
@@ -247,22 +258,61 @@ fn ago(s: u64) -> String {
     match s { s if s < 60 => format!("{s} с назад"), s if s < 3600 => format!("{} мин назад", s / 60), s => format!("{} ч назад", s / 3600) }
 }
 
-/// Флаг страны 22×14 с CDN ip2location: скачать один раз в папку настроек, дальше — с диска.
+/// Флаг страны высотой `h` (в точках окна) с flagcdn.com: скачать один раз в папку настроек, дальше — с диска.
 /// Пока не скачан — пустая картинка, окно перерисуется, когда файл появится.
-fn flag(code: Option<&str>) -> slint::Image {
-    thread_local! { static ASKED: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default()); }
+fn flag(code: Option<&str>, h: f32) -> slint::Image {
+    thread_local! {
+        static ASKED: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
+        static READY: RefCell<std::collections::HashMap<(String, u32), slint::Image>> = RefCell::new(Default::default());
+    }
     let Some(cc) = code.map(str::to_ascii_lowercase).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_lowercase())) else { return Default::default() };
-    let path = config::dir().join("flags").join(format!("{cc}.png"));
-    if let Ok(img) = slint::Image::load_from_path(&path) { return img; }
+    let px = (h * win().map_or(1.0, |w| w.window().scale_factor())).round() as u32;
+    if let Some(img) = READY.with(|r| r.borrow().get(&(cc.clone(), px)).cloned()) { return img; }
+    let path = config::dir().join("flags").join(format!("{cc}-160.png"));
+    if let Some(big) = slint::Image::load_from_path(&path).ok().and_then(|i| i.to_rgba8()) {
+        let img = slint::Image::from_rgba8(shrink(&big, px));
+        READY.with(|r| r.borrow_mut().insert((cc, px), img.clone()));
+        return img;
+    }
     if ASKED.with(|a| a.borrow_mut().insert(cc.clone())) {
         std::thread::spawn(move || {
-            let Ok(png) = update::https_get(&format!("https://cdn.ip2location.io/assets/img/flags/{cc}.png"), |_, _| {}) else { return };
+            let Ok(png) = update::https_get(&format!("https://flagcdn.com/w160/{cc}.png"), |_, _| {}) else { return };
             if !png.starts_with(b"\x89PNG") { return; }
             let _ = std::fs::create_dir_all(config::dir().join("flags"));
             if std::fs::write(&path, png).is_ok() { later(|| if let Some(w) = win() { fill(&w) }); }
         });
     }
     Default::default()
+}
+
+type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+/// Уменьшить до высоты `h` усреднением по площади: движок окна берёт по 4 точки, и мелкие звёзды и полосы рвутся.
+fn shrink(src: &Pixels, h: u32) -> Pixels {
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    let h = h.clamp(1, src.height().max(1));
+    let w = ((h as f32 * sw / sh).round() as u32).clamp(1, src.width().max(1));
+    let mut out = Pixels::new(w, h);
+    let from = src.as_slice();
+    // какие точки исходника накрывает точка `i` и с каким весом
+    let cover = |i: u32, step: f32| {
+        let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+        (a as u32..b.ceil() as u32).map(move |p| (p, (b.min(p as f32 + 1.0) - a.max(p as f32)).max(0.0)))
+    };
+    for (n, px) in out.make_mut_slice().iter_mut().enumerate() {
+        let (mut rgb, mut alpha, mut area) = ([0f32; 3], 0f32, 0f32);
+        for (y, wy) in cover(n as u32 / w, sh / h as f32).filter(|p| p.0 < src.height()) {
+            for (x, wx) in cover(n as u32 % w, sw / w as f32).filter(|p| p.0 < src.width()) {
+                let p = from[(y * src.width() + x) as usize];
+                let k = wx * wy * p.a as f32;
+                for (c, v) in rgb.iter_mut().zip([p.r, p.g, p.b]) { *c += k * v as f32; }
+                alpha += k;
+                area += wx * wy;
+            }
+        }
+        let c = |v: f32| if alpha > 0.0 { (v / alpha).round() as u8 } else { 0 };
+        *px = slint::Rgba8Pixel { r: c(rgb[0]), g: c(rgb[1]), b: c(rgb[2]), a: (alpha / area).round() as u8 };
+    }
+    out
 }
 
 /// Окно на macOS: свои слова там, где Windows-версия говорит о Планировщике, реестре и «Параметрах».
@@ -331,14 +381,15 @@ fn tick() {
 
     let s = config::load();
     if n % 5 == 1 { refresh_traffic(s.port); }
-    if crate::gemini::waiting() && let Err(e) = crate::gemini::sync(s.gemini, s.port) { journal::add(Level::Bad, e); }
+    // раз в 3 с: ждать закрытия ChatGPT можно часами, а каждая проверка перебирает процессы
+    if n.is_multiple_of(3) && (crate::apps::waiting(false).is_some() || crate::apps::waiting(true).is_some()) && let Err(e) = crate::apps::sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = ENV.with(|e| e.borrow().0);
-    let guard_ok = g.ok();
     // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
-    let st = status(sn.as_ref(), s.upstreams().len(), guard_ok, env_ok);
+    let st = status(sn.as_ref(), s.upstreams().len(), &g, env_ok);
     let icon = match st.level { 0 => State::Good, 1 => State::Warn, _ => State::Bad }; // 3 — прокси нет, Claude без сети
-    if LAST_ICON.with(|l| l.replace(Some(icon))) != Some(icon) {
+    let shown = Some((icon, st.headline.clone()));
+    if LAST_TRAY.with(|l| l.replace(shown.clone())) != shown {
         tray::set_status(trayicon::render(icon, tray::icon_size()), &format!("RustyCH: {}", st.headline));
     }
     let prev = LAST_LEVEL.with(|l| l.replace(st.level));
@@ -360,10 +411,11 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     }).collect();
     let g = GUARD.with(|g| g.borrow().clone());
     let (env_on, env_current) = ENV.with(|e| e.borrow().clone());
-    let guard_ok = g.ok();
-    let st = status(sn.as_ref(), urls.len(), guard_ok, env_on);
+    let st = status(sn.as_ref(), urls.len(), &g, env_on);
 
     a.set_level(st.level);
+    a.set_problem(st.problem);
+    a.set_checked(g.known && (!s.autostart || AUTO.with(Cell::get).is_some()));
     a.set_headline(st.headline.into());
     a.set_detail(st.detail.into());
     let ip = s.locked_ip.clone().or_else(|| live.first().copied().flatten().and_then(|p| p.exit_ip.clone())).unwrap_or_default();
@@ -371,7 +423,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     let geo = here.and_then(|p| p.geo.as_ref());
     // мост версии до 0.3.9 присылает только страну
     let country = geo.map(|g| g.name.clone()).or_else(|| here.and_then(|p| p.country.clone()));
-    a.set_ip_flag(flag(geo.map(|g| g.code.as_str()).or_else(|| here.and_then(|p| p.country_code.as_deref()))));
+    a.set_ip_flag(flag(geo.map(|g| g.code.as_str()).or_else(|| here.and_then(|p| p.country_code.as_deref())), 22.0));
     let pin = if s.locked_ip.is_some() { "закреплён за Claude" } else { "ещё не закреплён" };
     a.set_ip(ip.clone().into());
     let place = [country, geo.and_then(|g| g.net.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -397,13 +449,14 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
         let pf = |f: fn(&crate::core::ProxySnap) -> Option<String>| p.and_then(f).unwrap_or_default();
         ProxyRow {
             title: title(i).into(), label: u.label().into(),
-            ip: pf(|p| p.exit_ip.clone()).into(), country: pf(|p| p.country.clone()).into(), flag: flag(p.and_then(|p| p.country_code.as_deref())),
+            ip: pf(|p| p.exit_ip.clone()).into(), country: pf(|p| p.country.clone()).into(), flag: flag(p.and_then(|p| p.country_code.as_deref()), 13.0),
             ms: pf(|p| p.latency_ms.map(|m| format!("{m} мс"))).into(),
             state: state.into(), note: note.into(), way: pf(|p| p.way.clone()).into(),
             active: sn.as_ref().and_then(|x| x.current) == Some(i),
         }
     }).collect();
     a.set_proxies(model(rows));
+    a.set_removed(REMOVED.with(|r| r.borrow().as_ref().map(|(_, u)| u.label())).unwrap_or_default().into());
     a.set_checking(sn.as_ref().is_some_and(|x| x.checking));
     // файл Clod Helper читаем не каждую секунду, а при открытии окна и смене страницы
     let can_import = CAN_IMPORT.with(|c| *c.borrow_mut().get_or_insert_with(|| !config::clod_helper_proxies().is_empty()));
@@ -418,6 +471,8 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_guard_msg(g.msg.clone().into());
     a.set_guard_state(match (g.known, g.on, g.verified) {
         (false, _, _) => "Проверяю…",
+        _ if g.stale && MAC => "Обновился Claude Desktop или сменился порт моста: правила смотрят не туда. Mac один раз спросит пароль.",
+        _ if g.stale => "Обновился Claude Desktop или сменился порт моста: правила смотрят не туда. Windows один раз спросит права.",
         (_, false, _) => "Выключено. Программа, которой не указали прокси, уйдёт к Anthropic с настоящего IP.",
         (_, true, Some(false)) => "Правило стоит, но прямое соединение прошло. Похоже, мешает другой брандмауэр или антивирус. Повторно проверю, когда защиту включат заново.",
         (_, true, Some(true)) => "Включено и проверено: прямое соединение с Anthropic не проходит.",
@@ -427,31 +482,49 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_desktop_note(match (&g.desktop, g.on) {
         (guard::Policy::Foreign(u), _) => format!("Claude Desktop настроен на другой прокси ({u}). RustyCH эту настройку не трогает."),
         (_, true) if !g.stale => format!("Claude Desktop ходит через мост на 127.0.0.1:{dport}, весь его трафик — через прокси."),
-        _ => format!("Claude Desktop пойдёт через мост на 127.0.0.1:{dport}: политика Claude {}, как у Clod Helper.", if MAC { "в Managed Preferences" } else { "в реестре" }),
+        _ => format!("Claude Desktop пойдёт через мост на 127.0.0.1:{dport}."),
     }.into());
     a.set_desktop_foreign(matches!(g.desktop, guard::Policy::Foreign(_)));
     a.set_env_on(env_on);
     a.set_env_current(env_current.into());
     a.set_mode(if s.mode == config::Mode::All { 1 } else { 0 });
-    let gport = crate::gemini::port(s.port);
+    let gport = crate::apps::port(s.port);
     let listening = sn.as_ref().is_some_and(|x| x.gemini_port == gport);
+    let old_bridge = sn.as_ref().is_some_and(|x| x.version != VERSION);
+    let close = |names: &str, on| format!("Закройте полностью, вместе со значком в трее: {names}. Как только закроется — {} прокси.", if on { "пропишу" } else { "уберу" });
+    let deaf = || if old_bridge { "Мост старой версии — обновите его в «Настройках».".to_string() } else { format!("Мост не слушает :{gport} — порт занят? Подробности в журнале.") };
+    let waiting = crate::apps::waiting(false);
     a.set_gemini_on(s.gemini);
-    let waiting = crate::gemini::waiting();
-    a.set_gemini_warn(waiting || (s.gemini && !listening));
-    a.set_gemini_note(if waiting {
-        format!("Закрой Gemini полностью, вместе со значком в трее, — {} прокси, как только он закроется.", if s.gemini { "пропишу в нём" } else { "уберу из него" })
+    a.set_gemini_warn(waiting.is_some() || (s.gemini && !listening));
+    a.set_gemini_note(if let Some(names) = waiting {
+        close(&names, s.gemini)
     } else if !s.gemini {
-        "Приложение Gemini целиком и Antigravity — через тот же прокси. Прокси прописывается в самом Gemini: браузеры и Windows не трогаем.".to_string()
-    } else if !crate::gemini::installed() {
-        format!("Приложение Gemini не найдено. Antigravity и Gemini CLI идут через :{} (HTTPS_PROXY), если включён «Claude Code через мост».", s.port)
-    } else if listening && env_on {
-        format!("Gemini идёт через мост :{gport} (прокси прописан в самом Gemini), Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
-    } else if listening {
-        format!("Gemini идёт через мост :{gport}. Antigravity и Gemini CLI берут прокси из HTTPS_PROXY — включи «Claude Code через мост».")
-    } else if sn.as_ref().is_some_and(|x| x.version != VERSION) {
-        format!("Мост старой версии и не слушает :{gport} — обнови его в «Настройках».")
+        "Прокси прописывается в самих программах: браузеры и Windows не трогаем.".to_string()
+    } else if !crate::apps::installed(false) {
+        format!("Программы Gemini и Antigravity не найдены. Gemini CLI идёт через :{} (HTTPS_PROXY), если включён «Claude Code через мост».", s.port)
+    } else if !listening {
+        deaf()
+    } else if env_on {
+        format!("Окна — через мост :{gport}, агент Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
     } else {
-        format!("Мост не слушает :{gport} — порт занят? Подробности в журнале.")
+        "Gemini CLI и агент Antigravity берут прокси из HTTPS_PROXY — включите «Claude Code через мост».".to_string()
+    }.into());
+    let waiting = crate::apps::waiting(true);
+    a.set_chatgpt_on(s.chatgpt);
+    // старый мост адресов OpenAI не знает и повёл бы codex.exe напрямую
+    a.set_chatgpt_warn(waiting.is_some() || (s.chatgpt && (!listening || old_bridge || !env_on)));
+    a.set_chatgpt_note(if let Some(names) = waiting {
+        close(&names, s.chatgpt)
+    } else if !s.chatgpt {
+        "Прокси прописывается в самой программе ChatGPT: браузеры не трогаем.".to_string()
+    } else if !listening || old_bridge {
+        deaf()
+    } else if !env_on {
+        "Codex берёт прокси из HTTPS_PROXY и сейчас идёт напрямую — включите «Claude Code через мост».".to_string()
+    } else if !crate::apps::installed(true) {
+        format!("Программа ChatGPT не найдена. Codex в терминале идёт через :{} (HTTPS_PROXY).", s.port)
+    } else {
+        format!("Окно — через мост :{gport}, Codex — через :{} (HTTPS_PROXY).", s.port)
     }.into());
 
     // инструменты
@@ -470,7 +543,8 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     if ch { gone.extend(["Локальная переписка вкладок Code и Cowork", "~/.claude/projects, там же память проектов Claude Code"]); }
     if gone.is_empty() { gone.push("Ничего: не выбрано, что очищать"); }
     a.set_wipe_gone(strings(&gone));
-    let mut kept = vec!["Чаты и проекты в облаке claude.ai", "Настройки MCP, CLAUDE.md, скиллы и плагины", "Сама программа Claude и её настройки окна"];
+    let mut kept = vec!["Чаты и проекты в облаке claude.ai", "Настройки MCP, CLAUDE.md, скиллы и плагины", "Сама программа Claude и её настройки окна",
+        "IP, с которого Claude ходит в сеть, аккаунт и подписка", "Куки claude.ai в обычном браузере: их чистите в самом браузере"];
     if !ch { kept.insert(0, "Локальные чаты Code и Cowork"); }
     a.set_wipe_kept(strings(&kept));
     a.set_claude_running(t.running);
@@ -491,18 +565,22 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     // программы
     let t = TRAFFIC.with(|x| x.borrow().clone());
     let alarm = BYPASS.with(Cell::get).map(|n| n >= 2);
-    a.set_apps(model(vec![
-        app_row("Claude Desktop", &t.desktop, false, alarm[0]),
-        app_row("Claude Code", &t.code, true, alarm[1]),
-        app_row("Gemini", &t.gemini, false, alarm[2]),
-        app_row("Antigravity", &t.antigravity, false, false),
-    ]));
+    let offline = st.level >= 2;
+    let row = |name, a, sessions, alarm, on: bool| AppRow { on, ..app_row(name, a, sessions, alarm, offline && on) };
+    let mut rows = vec![
+        row("Claude Desktop", &t.desktop, false, alarm[0], true),
+        row("Claude Code", &t.code, true, alarm[1], true),
+        row("Gemini", &t.gemini, false, alarm[2], s.gemini),
+        row("Antigravity", &t.antigravity, false, false, s.gemini),
+    ];
+    if !MAC { rows.push(row("ChatGPT", &t.chatgpt, false, alarm[3], s.chatgpt)); }
+    a.set_apps(model(rows));
 
     // журнал: общий файл, туда пишут и окно, и мост
     // разбор журнала (до 96 КБ) — только когда он на экране
-    if a.get_page() == 4 {
+    if matches!(a.get_page(), 0 | 4) {
         // столько последних, сколько влезает в окно без прокрутки; весь журнал — файл в папке данных
-        let ev: Vec<EventRow> = journal::list().into_iter().take(14).map(|e| EventRow {
+        let ev: Vec<EventRow> = journal::list().into_iter().take(if a.get_page() == 4 { 14 } else { 3 }).map(|e| EventRow {
             time: e.time.into(), text: e.text.into(),
             level: match e.level { Level::Info => 0, Level::Good => 1, Level::Warn => 2, Level::Bad => 3 },
         }).collect();
@@ -633,25 +711,34 @@ fn addrs(v: &[std::net::SocketAddr]) -> String {
     if v.len() > 3 { format!("{} и ещё {}", head.join(", "), v.len() - 3) } else { head.join(", ") }
 }
 
-fn app_row(name: &str, a: &traffic::App, sessions: bool, alarm: bool) -> AppRow {
-    let state = if a.procs == 0 { "Не запущен".to_string() } else {
-        let mut v = Vec::new();
+fn app_row(name: &str, a: &traffic::App, sessions: bool, alarm: bool, offline: bool) -> AppRow {
+    let mut v = Vec::new();
+    if a.procs == 0 { v.push("Не запущен".to_string()); } else {
         if sessions { v.push(plural(a.procs as u64, "сессия", "сессии", "сессий")); }
-        v.push(match a.via { 0 => "через мост сейчас ничего".to_string(), n => format!("через мост: {}", plural(n as u64, "соединение", "соединения", "соединений")) });
-        if !a.direct.is_empty() { v.push(format!("мимо моста: {}", addrs(&a.direct))); }
-        v.join(" · ")
-    };
-    AppRow { name: name.into(), state: state.into(), dot: if a.procs == 0 { 3 } else if alarm { 2 } else if a.direct.is_empty() { 0 } else { 1 } }
+        v.push(match a.via {
+            _ if offline => "ждёт сеть".to_string(),
+            0 => "через мост сейчас ничего".to_string(),
+            n => format!("через мост: {}", plural(n as u64, "соединение", "соединения", "соединений")),
+        });
+    }
+    // мимо моста при живом мосте — ещё не беда (Gemini входит в аккаунт Google напрямую), беду решает `bypassing`
+    let dot = if a.procs == 0 { 3 } else if alarm { 2 } else if offline || (a.via == 0 && !a.direct.is_empty()) { 1 } else { 0 };
+    let mut short = v.join(" · ");
+    if !a.direct.is_empty() { v.push(format!("мимо моста: {}", addrs(&a.direct))); }
+    let state = v.join(" · ");
+    if dot == 2 || (dot == 1 && !offline) { short = state.clone(); }
+    AppRow { name: name.into(), state: state.into(), short: short.into(), dot, on: true }
 }
 
-/// Кто ходит мимо моста так, что надо бить тревогу: [Claude Desktop, Claude Code, Gemini]. Только тот, кого
+/// Кто ходит мимо моста так, что надо бить тревогу: [Claude Desktop, Claude Code, Gemini, ChatGPT]. Только тот, кого
 /// направили в мост. Вход в аккаунт Google у Gemini (Argo) ходит напрямую всегда — тревожно, только если
 /// через мост у Gemini нет ничего.
-fn bypassing(t: &traffic::Snapshot, desktop_ours: bool, env_on: bool, gemini_on: bool) -> [bool; 3] {
+fn bypassing(t: &traffic::Snapshot, desktop_ours: bool, env_on: bool, on: config::Apps) -> [bool; 4] {
     [
         desktop_ours && !t.desktop.direct.is_empty(),
         env_on && !t.code.direct.is_empty(),
-        gemini_on && t.gemini.via == 0 && !t.gemini.direct.is_empty(),
+        on.gemini && t.gemini.via == 0 && !t.gemini.direct.is_empty(),
+        on.chatgpt && !t.chatgpt.direct.is_empty(),
     ]
 }
 
@@ -663,11 +750,13 @@ fn refresh_traffic(port: u16) {
         let s = config::load();
         let desktop_ours = guard::policy_ours(port);
         let env = read_env(port);
-        let bad = bypassing(&t, desktop_ours, env.0, s.gemini);
+        // пока ждём, что ChatGPT закроют, он и должен идти мимо — об этом говорит «Защита»
+        let on = config::Apps { chatgpt: s.chatgpt && crate::apps::waiting(true).is_none(), ..s.apps() };
+        let bad = bypassing(&t, desktop_ours, env.0, on);
         later(move || {
             ENV.with(|e| *e.borrow_mut() = env);
             let mut n = BYPASS.with(Cell::get);
-            for (i, (name, a)) in [("Claude Desktop", &t.desktop), ("Claude Code", &t.code), ("Gemini", &t.gemini)].into_iter().enumerate() {
+            for (i, (name, a)) in [("Claude Desktop", &t.desktop), ("Claude Code", &t.code), ("Gemini", &t.gemini), ("ChatGPT", &t.chatgpt)].into_iter().enumerate() {
                 n[i] = if bad[i] { n[i].saturating_add(1) } else { 0 };
                 if n[i] == 2 {
                     journal::add(Level::Warn, format!("{name} ходит мимо моста: {}", addrs(&a.direct)));
@@ -850,7 +939,19 @@ fn wire(w: &MainWindow) {
     a.on_remove_proxy(|i| {
         if let Some(Some(u)) = edit_proxies(|v| ((i as usize) < v.len()).then(|| v.remove(i as usize))) {
             journal::add(Level::Info, format!("Прокси {} удалён", u.label()));
+            REMOVED.with(|r| *r.borrow_mut() = Some((i as usize, u)));
+            if let Some(w) = win() { fill(&w); }
         }
+    });
+    a.on_undo_remove(|| {
+        let Some((i, u)) = REMOVED.with(|r| r.borrow_mut().take()) else { return };
+        let label = u.label();
+        if edit_proxies(|v| if !v.contains(&u) { v.insert(i.min(v.len()), u.clone()) }).is_some() {
+            journal::add(Level::Info, format!("Прокси {label} возвращён"));
+        } else {
+            REMOVED.with(|r| *r.borrow_mut() = Some((i, u))); // настройки не прочитались — кнопка остаётся
+        }
+        if let Some(w) = win() { fill(&w); }
     });
     a.on_make_main(|i| {
         let main = edit_proxies(|v| ((i as usize) < v.len() && i > 0).then(|| {
@@ -898,7 +999,12 @@ fn wire(w: &MainWindow) {
     a.on_gemini(|on| {
         config::update(|s| s.gemini = on);
         link::send(Cmd::Reload);
-        gemini_now(on, config::load().port);
+        apps_now(true);
+    });
+    a.on_chatgpt(|on| {
+        config::update(|s| s.chatgpt = on);
+        link::send(Cmd::Reload);
+        apps_now(false);
     });
     a.on_scan_tools(scan_tools);
     a.on_wipe(|| {
@@ -1025,7 +1131,7 @@ fn wire(w: &MainWindow) {
     a.on_set_port(|text| {
         let Some(w) = win() else { return };
         let msg = match text.trim().parse::<u16>() {
-            // следующие два порта — Claude Desktop и Gemini
+            // следующие два порта — Claude Desktop и другие программы (Gemini, ChatGPT)
             Ok(p) if (1024..u16::MAX - 1).contains(&p) => {
                 let old = config::load().port;
                 if p != old {
@@ -1034,7 +1140,7 @@ fn wire(w: &MainWindow) {
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
                     refresh_env(p);
-                    if config::load().gemini { gemini_now(true, p); }
+                    if config::load().apps().any() { apps_now(true); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
                     refresh_guard();
@@ -1070,7 +1176,14 @@ fn wire(w: &MainWindow) {
     a.on_update_bridge(|| update_bridge(true));
     a.on_page_shown(|p| {
         CAN_IMPORT.with(|c| *c.borrow_mut() = None);
-        if let Some(w) = win() { fill(&w); }
+        REMOVED.with(|r| *r.borrow_mut() = None);
+        if let Some(w) = win() {
+            // начатый вопрос не ждёт на странице, с которой ушли
+            let a = w.global::<App>();
+            a.set_relock_confirm(false);
+            a.set_wipe_confirm(false);
+            fill(&w);
+        }
         match p {
             2 => refresh_guard(),
             3 => { scan_tools(); scan_clod(); }
@@ -1099,26 +1212,70 @@ mod tests {
     fn bypass_alarm() {
         let out: std::net::SocketAddr = "160.79.104.10:443".parse().unwrap();
         let app = |via, direct: bool| traffic::App { procs: 1, via, direct: if direct { vec![out] } else { vec![] } };
-        let t = |d, c, g| traffic::Snapshot { desktop: d, code: c, gemini: g, antigravity: app(0, true) };
+        let t = |d, c, g| traffic::Snapshot { desktop: d, code: c, gemini: g, antigravity: app(0, true), chatgpt: app(3, false) };
+        let both = config::Apps { gemini: true, chatgpt: true };
         // все мимо, но в мост никого не направляли — тревоги нет; Antigravity не в счёт никогда
-        assert_eq!(bypassing(&t(app(0, true), app(0, true), app(0, true)), false, false, false), [false; 3]);
-        assert_eq!(bypassing(&t(app(3, true), app(1, true), app(0, true)), true, true, true), [true; 3]);
+        assert_eq!(bypassing(&t(app(0, true), app(0, true), app(0, true)), false, false, config::Apps::default()), [false; 4]);
+        assert_eq!(bypassing(&t(app(3, true), app(1, true), app(0, true)), true, true, both), [true, true, true, false]);
         // Gemini: Argo напрямую при живом мосте — норма; ничего через мост — тревога
-        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(12, true)), true, true, true), [false; 3]);
-        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(0, false)), true, true, true), [false; 3]);
+        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(12, true)), true, true, both), [false; 4]);
+        assert_eq!(bypassing(&t(app(1, false), app(1, false), app(0, false)), true, true, both), [false; 4]);
+        // ChatGPT весь идёт через мост: любое прямое соединение — утечка
+        let leak = traffic::Snapshot { chatgpt: app(3, true), ..Default::default() };
+        assert_eq!(bypassing(&leak, true, true, both), [false, false, false, true]);
     }
 
     #[test]
     fn bridge_down_is_offline_unless_nothing_set_up() {
-        assert_eq!(status(None, 0, true, true).level, 3);
-        assert_eq!(status(None, 1, true, true).level, 2);
+        let on = GuardInfo { known: true, on: true, ..Default::default() };
+        let off = GuardInfo { known: true, ..Default::default() };
+        let old = GuardInfo { stale: true, ..on.clone() };
+        assert_eq!(status(None, 0, &on, true).level, 3);
+        let st = status(None, 1, &on, true);
+        assert_eq!((st.level, st.problem), (2, 2));
         let mut s = Snap { proxies: vec![crate::core::ProxySnap { ok: Some(true), fit: 0, ..Default::default() }], ..Default::default() };
-        assert_eq!(status(Some(&s), 1, true, true).level, 0);
-        assert_eq!(status(Some(&s), 1, false, true).level, 1);
+        assert_eq!(status(Some(&s), 1, &on, true).level, 0);
+        // работает, но не закрыто: каждое своими словами, «без сети» не пишем
+        for (g, env, word) in [(&off, true, "не включена"), (&old, true, "устарела"), (&on, false, "мимо моста")] {
+            let st = status(Some(&s), 1, g, env);
+            assert!(st.level == 1 && st.problem == 0 && st.headline.contains(word), "{}", st.headline);
+        }
         s.proxies[0].fit = 2;
-        assert_eq!(status(Some(&s), 1, true, true).level, 2);
+        let st = status(Some(&s), 1, &on, true);
+        assert_eq!((st.level, st.problem), (2, 1));
         s.allow_other_ip = true;
-        assert_eq!(status(Some(&s), 1, true, true).level, 0);
+        assert_eq!(status(Some(&s), 1, &on, true).level, 0);
+        s.listen_error = Some("порт занят".into());
+        assert_eq!(status(Some(&s), 1, &on, true).problem, 3);
+    }
+
+    #[test]
+    fn program_row_is_calm_unless_something_leaks() {
+        let out: std::net::SocketAddr = "142.250.1.1:443".parse().unwrap();
+        let app = |procs, via, direct: bool| traffic::App { procs, via, direct: if direct { vec![out] } else { vec![] } };
+        // Gemini входит в Google напрямую при живом мосте: зелёный, адрес — только в журнале
+        let r = app_row("Gemini", &app(1, 4, true), false, false, false);
+        assert!(r.dot == 0 && !r.short.contains("мимо") && r.state.contains("мимо"));
+        let r = app_row("Claude Code", &app(2, 3, true), true, true, false);
+        assert!(r.dot == 2 && r.short.contains("мимо"));
+        let r = app_row("Claude Code", &app(2, 3, false), true, false, true);
+        assert!(r.dot == 1 && r.short.contains("ждёт сеть"));
+        assert_eq!(app_row("Gemini", &app(0, 0, false), false, false, true).dot, 3);
+    }
+
+    #[test]
+    fn flags_shrink_by_area() {
+        let px = |r, a| slint::Rgba8Pixel { r, g: 0, b: 0, a };
+        // полосы в точку шириной: каждая точка результата — поровну из обеих
+        let mut b = Pixels::new(8, 4);
+        for (i, p) in b.make_mut_slice().iter_mut().enumerate() { *p = px(if i % 2 == 0 { 200 } else { 100 }, 255); }
+        let s = shrink(&b, 2);
+        assert_eq!((s.width(), s.height()), (4, 2));
+        assert!(s.as_slice().iter().all(|p| *p == px(150, 255)));
+        // прозрачные точки не темнят край, а дробный размер не выходит за картинку
+        for (i, p) in b.make_mut_slice().iter_mut().enumerate() { *p = if i % 8 < 4 { px(200, 255) } else { px(0, 0) }; }
+        assert!(shrink(&b, 3).as_slice().iter().all(|p| p.a == 0 || p.r == 200));
+        assert_eq!(shrink(&b, 100).height(), 4);
     }
 
     #[test]

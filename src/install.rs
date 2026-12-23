@@ -163,15 +163,14 @@ pub fn uninstall() {
     // мост — отдельный процесс из папки установки: без остановки его файл не удалить
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
-    // прокси моста в Gemini и PAC v0.5.0 в Windows: без моста Gemini остался бы без сети.
-    // Открытый Gemini перезапишет свой профиль при выходе — закрываем его сами
-    let _ = crate::gemini::undo_pac();
-    let _ = crate::gemini::sync_now(false, port);
-    // Gemini не закрылся сам — просим
-    while crate::gemini::waiting()
-        && message("Закройте Gemini полностью, вместе со значком в трее, и нажмите ОК: RustyCH уберёт из него свой прокси.\n\nБез этого Gemini останется без сети.", MB_OKCANCEL | MB_ICONWARNING) == IDOK
+    // прокси моста в профилях Gemini, Antigravity, ChatGPT и PAC v0.5.0 в Windows: без моста они остались бы без сети.
+    // Открытый Gemini закрываем сами, остальных просим закрыть
+    let _ = crate::apps::undo_pac();
+    let _ = crate::apps::sync_now(Default::default(), port);
+    while let Some(names) = match (crate::apps::waiting(false), crate::apps::waiting(true)) { (Some(a), Some(b)) => Some(format!("{a} и {b}")), (a, b) => a.or(b) }
+        && message(&format!("Закройте полностью, вместе со значком в трее: {names}. Потом нажмите ОК — RustyCH уберёт оттуда свой прокси.\n\nИначе {names} останется без сети."), MB_OKCANCEL | MB_ICONWARNING) == IDOK
     {
-        let _ = crate::gemini::sync(false, port);
+        let _ = crate::apps::sync(Default::default(), port);
     }
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());

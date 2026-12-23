@@ -1,7 +1,7 @@
 //! Мост: HTTP-прокси на 127.0.0.1:<порт>. Claude Code приходит сюда через HTTPS_PROXY.
 //! Anthropic (и всё, если режим «всё через прокси») — через `Core::open`, остальное напрямую,
 //! внутренние адреса (локалка, VPN компании) — всегда напрямую.
-use crate::config::Mode;
+use crate::config::{Apps, Mode};
 use crate::core::{core, lock};
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -43,6 +43,9 @@ pub const GOOGLE: &[&str] = &[
     "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com", "businessaicode.googleapis.com",
 ];
 
+/// ChatGPT и Codex — список OpenAI (help.openai.com, статья 9247338). Включаются выключателем «ChatGPT».
+pub const OPENAI: &[&str] = &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com", "openaimerge.com"];
+
 fn listed(host: &str, list: &[&str]) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     list.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
@@ -65,8 +68,8 @@ pub fn is_internal(host: &str) -> bool {
     !h.contains('.') || h.ends_with(".local") || h.ends_with(".lan") || h.ends_with(".internal") || h.ends_with(".home.arpa")
 }
 
-pub fn via_proxy(host: &str, mode: Mode, gemini: bool) -> bool {
-    if is_anthropic(host) || (gemini && listed(host, GOOGLE)) { return true; }
+pub fn via_proxy(host: &str, mode: Mode, on: Apps) -> bool {
+    if is_anthropic(host) || (on.gemini && listed(host, GOOGLE)) || (on.chatgpt && listed(host, OPENAI)) { return true; }
     if is_internal(host) { return false; }
     mode == Mode::All
 }
@@ -85,9 +88,9 @@ async fn bind(port: u16) -> Result<TcpListener, String> {
     }
 }
 
-/// Вход моста: Claude Code (умный режим), Claude Desktop и Gemini (всё через прокси).
+/// Вход моста: Claude Code (умный режим), Claude Desktop и программы из `apps` (всё через прокси).
 #[derive(Clone, Copy, PartialEq)]
-enum Entry { Code, Desktop, Gemini }
+enum Entry { Code, Desktop, Apps }
 
 async fn accept(l: TcpListener, entry: Entry) {
     loop {
@@ -98,8 +101,8 @@ async fn accept(l: TcpListener, entry: Entry) {
 }
 
 /// (Пере)запустить мост: `port` — для Claude Code, `port + 1` — для Claude Desktop, `port + 2` — для Gemini,
-/// если он включён. Ошибка привязки входов Claude видна в `Core::listen_error`.
-pub fn restart(rt: &tokio::runtime::Handle, port: u16, gemini: bool) {
+/// Antigravity и ChatGPT, если они включены. Ошибка привязки входов Claude видна в `Core::listen_error`.
+pub fn restart(rt: &tokio::runtime::Handle, port: u16, apps: bool) {
     if let Some(t) = lock(&TASK).take() { t.abort(); }
     let desktop = crate::guard::desktop_port(port);
     let h = rt.spawn(async move {
@@ -113,14 +116,14 @@ pub fn restart(rt: &tokio::runtime::Handle, port: u16, gemini: bool) {
             }
         };
         *lock(&core().listen_error) = None;
-        // вход Gemini не обязателен: занятый порт не должен оставить без сети Claude
-        let gport = crate::gemini::port(port);
-        let gem = if gemini { bind(gport).await.inspect_err(|e| crate::journal::add(crate::journal::Level::Bad, e.clone())).ok() } else { None };
-        core().gemini_port.store(if gem.is_some() { gport } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-        let g = if gem.is_some() { format!(" и :{gport} (Gemini)") } else { String::new() };
+        // вход других программ не обязателен: занятый порт не должен оставить без сети Claude
+        let gport = crate::apps::port(port);
+        let other = if apps { bind(gport).await.inspect_err(|e| crate::journal::add(crate::journal::Level::Bad, e.clone())).ok() } else { None };
+        core().gemini_port.store(if other.is_some() { gport } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        let g = if other.is_some() { format!(" и :{gport} (Gemini, ChatGPT)") } else { String::new() };
         crate::journal::add(crate::journal::Level::Info, format!("Мост слушает 127.0.0.1:{port} (Claude Code), :{desktop} (Claude Desktop){g}"));
         // abort этой задачи останавливает все слушатели
-        tokio::join!(accept(code, Entry::Code), accept(desk, Entry::Desktop), async { if let Some(l) = gem { accept(l, Entry::Gemini).await } });
+        tokio::join!(accept(code, Entry::Code), accept(desk, Entry::Desktop), async { if let Some(l) = other { accept(l, Entry::Apps).await } });
     });
     *lock(&TASK) = Some(h);
 }
@@ -170,7 +173,7 @@ fn origin_form(head: &[u8], path: &str, method: &str, version: &str) -> Vec<u8> 
     out.into_bytes()
 }
 
-/// Claude Desktop и Gemini: весь их трафик — это сам сервис, поэтому всё через прокси
+/// Claude Desktop, Gemini, ChatGPT: весь их трафик — это сам сервис, поэтому всё через прокси
 /// (внутренние адреса — напрямую, как в режиме «всё через прокси»).
 async fn handle(mut client: TcpStream, entry: Entry) {
     let _ = client.set_nodelay(true);
@@ -191,10 +194,10 @@ async fn handle(mut client: TcpStream, entry: Entry) {
         return reply(&mut client, 400).await;
     };
     let c = core();
-    let (mode, gemini) = if entry == Entry::Code { let s = lock(&c.settings); (s.mode, s.gemini) } else { (Mode::All, false) };
-    let mut proxied = via_proxy(&host, mode, gemini);
+    let (mode, on) = if entry == Entry::Code { let s = lock(&c.settings); (s.mode, s.apps()) } else { (Mode::All, Apps::default()) };
+    let mut proxied = via_proxy(&host, mode, on);
     // режим «всё через прокси»: имя, которое ведёт во внутреннюю сеть (corp.example.ru → 10.x), — напрямую
-    if proxied && !is_anthropic(&host) && !listed(&host, GOOGLE)
+    if proxied && !is_anthropic(&host) && !listed(&host, GOOGLE) && !listed(&host, OPENAI)
         && let Ok(mut a) = tokio::net::lookup_host((host.as_str(), port)).await
         && a.any(|x| is_internal(&x.ip().to_string()))
     {
@@ -222,13 +225,12 @@ async fn reply(s: &mut TcpStream, code: u16) {
     answer(s, format!("HTTP/1.1 {code} {text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
 }
 
-/// Ответ самого моста. Сразу после записи сокет не закрываем: на ПК с фильтром трафика (на рабочем ПК Rusty —
-/// вероятно, раздельный туннель AmneziaVPN) Windows тогда иногда шлёт RST и ответ теряется целиком.
-/// Проба 19.12.2026 на голых сокетах: без паузы ~10% ответов пропало, с паузой 20 мс — ни одного из 300.
+/// Ответ самого моста. Соединение держим ещё 0,7 с: на рабочем ПК Rusty фильтр трафика (там стоят драйверы AdGuard)
+/// теряет ответ, если его тут же закрыть. Голые сокеты без моста, 23.12.2026: закрыли через 0–50 мс — ~2% ответов
+/// пропало, держали 0,7 с — ни одного из 400. Клиент не ждёт: конец ответа он знает по Content-Length.
 async fn answer(s: &mut TcpStream, text: String) {
     let _ = s.write_all(text.as_bytes()).await;
-    let _ = s.shutdown().await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
 }
 
 #[cfg(test)]
@@ -237,22 +239,27 @@ mod tests {
 
     #[test]
     fn routing() {
+        let (none, gemini, chatgpt) = (Apps::default(), Apps { gemini: true, chatgpt: false }, Apps { gemini: false, chatgpt: true });
         assert!(is_anthropic("api.anthropic.com"));
         assert!(is_anthropic("CLAUDE.AI."));
         assert!(is_anthropic("160.79.104.10"));
         assert!(!is_anthropic("notanthropic.com"));
-        assert!(via_proxy("statsig.anthropic.com", Mode::Smart, false));
-        assert!(!via_proxy("github.com", Mode::Smart, false));
-        assert!(via_proxy("github.com", Mode::All, false));
+        assert!(via_proxy("statsig.anthropic.com", Mode::Smart, none));
+        assert!(!via_proxy("github.com", Mode::Smart, none));
+        assert!(via_proxy("github.com", Mode::All, none));
         for h in ["192.168.9.44", "10.0.10.20", "localhost", "corp", "printer.local", "100.100.1.1", "::1"] {
-            assert!(!via_proxy(h, Mode::All, false), "{h}");
+            assert!(!via_proxy(h, Mode::All, none), "{h}");
         }
         // Gemini: адреса Google через прокси, только когда он включён, и не вся google.com
-        assert!(!via_proxy("gemini.google.com", Mode::Smart, false));
-        assert!(via_proxy("Gemini.Google.com.", Mode::Smart, true));
-        assert!(via_proxy("daily-cloudcode-pa.googleapis.com", Mode::Smart, true));
-        assert!(!via_proxy("www.google.com", Mode::Smart, true));
-        assert!(!via_proxy("notgemini.google.com", Mode::Smart, true));
+        assert!(!via_proxy("gemini.google.com", Mode::Smart, none));
+        assert!(via_proxy("Gemini.Google.com.", Mode::Smart, gemini));
+        assert!(via_proxy("daily-cloudcode-pa.googleapis.com", Mode::Smart, gemini));
+        assert!(!via_proxy("www.google.com", Mode::Smart, gemini));
+        assert!(!via_proxy("notgemini.google.com", Mode::Smart, gemini));
+        // ChatGPT: свой выключатель, чужие адреса не трогает
+        assert!(!via_proxy("chatgpt.com", Mode::Smart, gemini));
+        for h in ["chatgpt.com", "codex-cloud-backend.chatgpt.com", "api.openai.com", "files.oaiusercontent.com"] { assert!(via_proxy(h, Mode::Smart, chatgpt), "{h}"); }
+        assert!(!via_proxy("notopenai.com", Mode::Smart, chatgpt) && !via_proxy("gemini.google.com", Mode::Smart, chatgpt));
     }
 
     /// Страница в браузере, стучащаяся на 127.0.0.1, получает 400 на любом входе (и старый адрес PAC v0.5.0 тоже).
@@ -265,12 +272,12 @@ mod tests {
             let (s, _) = l.accept().await.unwrap();
             tokio::spawn(handle(s, entry));
             c.write_all(req.as_bytes()).await.unwrap();
-            let mut out = String::new();
-            // 5 с: первый запуск свежесобранного теста Defender иногда держит дольше 2 с
-            tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_string(&mut out)).await.unwrap().unwrap();
-            out
+            // ждём ответ, а не закрытие (см. `answer`)
+            let mut out = [0u8; 256];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), c.read(&mut out)).await.unwrap().unwrap();
+            String::from_utf8_lossy(&out[..n]).into_owned()
         }
-        assert!(ask(Entry::Gemini, "GET /gemini.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+        assert!(ask(Entry::Apps, "GET /gemini.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
         assert!(ask(Entry::Code, "GET /other HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 400"));
     }
 

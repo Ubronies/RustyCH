@@ -1,13 +1,14 @@
-//! macOS: «Gemini через прокси» пока только для Windows (там прокси пишется в профиль приложения Gemini).
+//! macOS: «Gemini через прокси» и «ChatGPT через прокси» пока только для Windows (там прокси пишется в профиль программы).
 //! Здесь — тот же интерфейс без действий, чтобы общий код не ветвился.
+use crate::config::Apps;
 
-/// Порт моста для Gemini: порт Claude Code + 2.
+/// Порт моста для этих программ: порт Claude Code + 2.
 pub fn port(bridge: u16) -> u16 { bridge.saturating_add(2) }
 
-pub fn installed() -> bool { false }
-pub fn waiting() -> bool { false }
-pub fn sync(_on: bool, _bridge: u16) -> Result<(), String> { Ok(()) }
-pub fn sync_now(_on: bool, _bridge: u16) -> Result<(), String> { Ok(()) }
+pub fn installed(_chatgpt: bool) -> bool { false }
+pub fn waiting(_chatgpt: bool) -> Option<String> { None }
+pub fn sync(_on: Apps, _bridge: u16) -> Result<(), String> { Ok(()) }
+pub fn sync_now(_on: Apps, _bridge: u16) -> Result<(), String> { Ok(()) }
 pub fn undo_pac() -> Result<(), String> { Ok(()) }
 
 /// Настройки прокси Windows из v0.5.0 (поле `gemini_saved` в общих настройках). На Mac не бывает.

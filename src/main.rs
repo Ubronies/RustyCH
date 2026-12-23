@@ -6,6 +6,8 @@
 
 // Системные модули: на Windows — src/*.rs, на macOS — src/mac/*.rs с тем же интерфейсом
 // (имя `winsys` осталось историческим: на Mac это launchd, папки ~/Library).
+#[cfg_attr(target_os = "macos", path = "mac/apps.rs")]
+mod apps;
 mod bridge;
 #[cfg_attr(target_os = "macos", path = "mac/claude_app.rs")]
 mod claude_app;
@@ -15,8 +17,6 @@ mod config;
 mod core;
 #[cfg_attr(target_os = "macos", path = "mac/envvar.rs")]
 mod envvar;
-#[cfg_attr(target_os = "macos", path = "mac/gemini.rs")]
-mod gemini;
 #[cfg_attr(target_os = "macos", path = "mac/guard.rs")]
 mod guard;
 #[cfg_attr(target_os = "macos", path = "mac/install.rs")]
@@ -73,15 +73,15 @@ fn bridge_main() {
     if !link::claim() { return; }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
     let s = config::load();
-    let (port, gemini) = (s.port, s.gemini);
+    let (port, apps) = (s.port, s.apps().any());
     core::init(s);
     journal::add(journal::Level::Info, format!("Мост {} запущен", env!("CARGO_PKG_VERSION")));
-    bridge::restart(rt.handle(), port, gemini);
+    bridge::restart(rt.handle(), port, apps);
     let h = rt.handle().clone();
     link::serve(move |cmd| match cmd {
         link::Cmd::Reload => {
             let c = core::core();
-            let ports = |s: &config::Settings| (s.port, s.gemini);
+            let ports = |s: &config::Settings| (s.port, s.apps().any());
             let old = ports(&core::lock(&c.settings));
             c.reload();
             let new = ports(&core::lock(&c.settings));

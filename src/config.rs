@@ -44,18 +44,34 @@ pub struct Settings {
     /// Ставить новые версии с GitHub самой (окно — сразу, мост — когда Claude закрыт).
     #[serde(default = "yes")]
     pub auto_update: bool,
-    /// Gemini через прокси: прокси в профиле самого Gemini и адреса Google в умном режиме (см. `gemini`).
+    /// Gemini и Antigravity через прокси: прокси в их профилях и адреса Google в умном режиме (см. `apps`).
     #[serde(default)]
     pub gemini: bool,
-    /// Настройки прокси Windows до PAC v0.5.0 — вернуть при уборке (`gemini::undo_pac`), потом пусто.
+    /// ChatGPT и Codex через прокси: так же, адреса OpenAI в умном режиме.
     #[serde(default)]
-    pub gemini_saved: Option<crate::gemini::Conf>,
+    pub chatgpt: bool,
+    /// NODE_USE_ENV_PROXY поставили мы (для ChatGPT) — нам и убирать.
+    #[serde(default)]
+    pub node_env: bool,
+    /// Настройки прокси Windows до PAC v0.5.0 — вернуть при уборке (`apps::undo_pac`), потом пусто.
+    #[serde(default)]
+    pub gemini_saved: Option<crate::apps::Conf>,
+}
+
+/// Какие программы, кроме Claude, вести через прокси.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Apps { pub gemini: bool, pub chatgpt: bool }
+
+impl Apps {
+    pub fn any(self) -> bool { self.gemini || self.chatgpt }
 }
 
 fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
 
 impl Settings {
+    pub fn apps(&self) -> Apps { Apps { gemini: self.gemini, chatgpt: self.chatgpt } }
+
     /// Новая установка: автозапуск включён — иначе после перезагрузки Claude без сети, пока не откроешь окно.
     pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, auto_update: true, autostart: true, ..Default::default() } }
 
@@ -187,7 +203,7 @@ pub fn unseal(stored: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 const PREFIX: &str = "kc:";
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn key_file() -> PathBuf { dir().join("settings.key") }
 
 #[cfg(target_os = "macos")]

@@ -23,7 +23,7 @@ export global Theme {
     out property <color> track: dark ? #ffffff2e : #00000026; // slider and bar tracks
     out property <color> strong-stroke: dark ? #ffffff8a : #00000072; // radio and toggle rims
     out property <color> separator: mac ? (dark ? #ffffff14 : #0000001a) : dark ? #ffffff14 : #00000012;
-    out property <color> selected: mac ? accent : dark ? #ffffff0f : #0b7cbf1a; // the chosen navigation row
+    out property <color> selected: mac ? accent : dark ? #ffffff0f : #0a6ca61a; // the chosen navigation row
 
     // text
     out property <color> text: mac ? (dark ? #f5f5f7 : #1d1d1f) : dark ? #ffffff : #1b1b1f;
@@ -31,23 +31,24 @@ export global Theme {
     out property <color> tertiary: mac ? (dark ? #8d8d93 : #6e6e73) : dark ? #9a9aa0 : #686b74; // >= 4.5:1 on card and backdrop
 
     // accent and status
-    out property <color> accent: mac ? mac-accent : dark ? #6cd0f5 : #0b7cbf;
-    out property <color> accent-hover: mac ? (dark ? mac-accent.brighter(15%) : mac-accent.darker(15%)) : dark ? #5cbfe6 : #1a8bd0;
+    out property <color> accent: mac ? mac-accent : dark ? #6cd0f5 : #0a6ca6; // dark enough for text on the backdrop
+    out property <color> accent-hover: mac ? (dark ? mac-accent.brighter(15%) : mac-accent.darker(15%)) : dark ? #5cbfe6 : #0b7cbf;
     out property <color> on-accent: mac ? #ffffff : dark ? #000000 : #ffffff;
-    out property <color> orange: mac ? (dark ? #ff9f0a : #c25e00) : dark ? #fc9d5a : #b85000; // warnings only; dark enough for text in light
-    out property <color> green: mac ? (dark ? #30d158 : #248a3d) : dark ? #6ccb5f : #0f7b0f;
+    out property <color> orange: mac ? (dark ? #ff9f0a : #b05000) : dark ? #fc9d5a : #b85000; // warnings only; dark enough for text in light
+    out property <color> green: mac ? (dark ? #30d158 : #1c7430) : dark ? #6ccb5f : #0f7b0f;
     out property <color> red: mac ? (dark ? #ff453a : #d70015) : dark ? #ff99a4 : #c42b1c;
-    out property <color> skeleton: dark ? #ffffff17 : #00000012; // loading placeholders
-    out property <float> frost: mac ? 0 : dark ? 0.04 : 0.025; // opacity of the frost-noise tile over the backdrop
-    out property <color> thumb: mac ? #ffffff : dark ? #454549 : #ffffff;
+    out property <color> on-red: mac ? (dark ? #2b0000 : #ffffff) : dark ? #3b0509 : #ffffff; // text on a red button
+    out property <color> link: mac ? (dark ? #4aa3ff : #0060c8) : accent; // accent as text; the Mac accent itself is too light for it
+    out property <color> focus: dark ? #ffffff : #1b1b1f; // the frame round the control the keyboard is on
 
-    // the case schematic on «Обзор»: a darker well, flat parts on it, fine hub lines; air coming
-    // in is drawn cool, air going out warm
-    out property <color> case-well: mac ? (dark ? #1e1e1e : #f5f5f7) : dark ? #232429 : #f0f3f8;
-    out property <color> case-part: dark ? #393a41 : #e1e6ee;
-    out property <color> case-hub: dark ? #54565e : #c3cad6;
-    out property <color> cool: dark ? #7dd3fc : #0284c7;
-    out property <color> warm: dark ? #fb7185 : #dc2626;
+    // the panel on «Обзор»: the night blue and the ice of the logo, the same in both themes
+    out property <color> hero: #0f1b2d;
+    out property <color> hero-stroke: dark ? #ffffff1f : transparent;
+    out property <color> hero-text: #ffffff;
+    out property <color> hero-secondary: #b9c9dc;
+    out property <color> hero-ok: #6cd0f5;
+    out property <color> hero-warn: #fc9d5a;
+    out property <color> hero-bad: #ff99a4;
 
     // type (Segoe UI Variable, the Windows 11 font) and icons (Segoe Fluent Icons);
     // Windows 10 has neither: Segoe UI and Segoe MDL2 Assets (same codepoints for every glyph we use)
@@ -60,7 +61,6 @@ export global Theme {
     out property <length> body-strong: mac ? 13px : 14px;
     out property <length> body: 13px;
     out property <length> caption: mac ? 11px : 12px;
-    out property <length> stat: 26px;
 
     // shape and rhythm (4 px grid)
     out property <length> radius: mac ? 10px : 8px; // cards

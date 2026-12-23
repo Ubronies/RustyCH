@@ -17,7 +17,7 @@ pub struct App {
 }
 
 #[derive(Clone, Default, Debug)]
-pub struct Snapshot { pub desktop: App, pub code: App, pub gemini: App, pub antigravity: App }
+pub struct Snapshot { pub desktop: App, pub code: App, pub gemini: App, pub antigravity: App, pub chatgpt: App }
 
 #[derive(Debug, PartialEq)]
 enum Kind { Bridge, Direct, Skip }
@@ -28,7 +28,7 @@ const DNS: &[&str] = &[
     "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844",
 ];
 
-/// `bridge` — порт Claude Code; Desktop и Gemini — следующие два.
+/// `bridge` — порт Claude Code; Desktop и программы из `apps` — следующие два.
 fn kind(remote: SocketAddr, bridge: u16) -> Kind {
     let ip = remote.ip().to_canonical();
     let local = match ip {
@@ -57,13 +57,33 @@ fn tally(pids: &[u32], conns: &[(u32, SocketAddr)], bridge: u16) -> App {
     a
 }
 
+#[derive(Debug, PartialEq)]
+enum Other { Gemini, Antigravity, ChatGpt }
+
+/// Чей процесс: имя и путь exe маленькими буквами.
+fn whose(name: &str, exe: &str) -> Option<Other> {
+    match name {
+        "gemini.exe" => Some(Other::Gemini),
+        // shortcut: language_server так же называется и у Windsurf; понадобится различать — смотреть на путь
+        "antigravity.exe" | "antigravity ide.exe" | "language_server.exe" | "language_server_windows_x64.exe" => Some(Other::Antigravity),
+        // codex.exe — и внутри ChatGPT, и сам по себе в терминале
+        "chatgpt.exe" | "codex.exe" => Some(Other::ChatGpt),
+        // помощники Antigravity — по папке установки (Windows …\Antigravity\, macOS Antigravity.app/)
+        _ => [r"\antigravity\", r"\antigravity ide\", "/antigravity.app/"].iter().any(|d| exe.contains(d)).then_some(Other::Antigravity),
+    }
+}
+
 pub fn snapshot(bridge: u16) -> Snapshot {
     let (desktop, cli) = crate::tools::wipe::claude_pids();
-    let (mut gemini, mut agy) = (Vec::new(), Vec::new());
+    let (mut gemini, mut agy, mut gpt) = (Vec::new(), Vec::new(), Vec::new());
     for (pid, p) in crate::tools::wipe::process_list().processes() {
-        if p.name().eq_ignore_ascii_case("Gemini.exe") { gemini.push(pid.as_u32()); }
-        // Antigravity и его language_server — по папке установки (Windows …\Antigravity\, macOS Antigravity.app/)
-        else if p.exe().is_some_and(|e| { let e = e.to_string_lossy().to_lowercase(); e.contains(r"\antigravity\") || e.contains("/antigravity.app/") }) { agy.push(pid.as_u32()); }
+        let exe = p.exe().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match whose(&p.name().to_string_lossy().to_lowercase(), &exe) {
+            Some(Other::Gemini) => gemini.push(pid.as_u32()),
+            Some(Other::Antigravity) => agy.push(pid.as_u32()),
+            Some(Other::ChatGpt) => gpt.push(pid.as_u32()),
+            None => {}
+        }
     }
     let conns = established();
     Snapshot {
@@ -71,6 +91,7 @@ pub fn snapshot(bridge: u16) -> Snapshot {
         code: tally(&cli, &conns, bridge),
         gemini: tally(&gemini, &conns, bridge),
         antigravity: tally(&agy, &conns, bridge),
+        chatgpt: tally(&gpt, &conns, bridge),
     }
 }
 
@@ -151,6 +172,16 @@ mod tests {
         // считаем только свои процессы
         let conns = [(1, a("127.0.0.1:1489")), (1, a("160.79.104.10:443")), (2, a("203.0.113.5:443")), (1, a("192.168.0.1:80"))];
         assert_eq!(tally(&[1, 3], &conns, 1488), App { procs: 2, via: 1, direct: vec![a("160.79.104.10:443")] });
+    }
+
+    #[test]
+    fn whose_process() {
+        let w = |path: &str| { let p = path.to_lowercase(); whose(p.rsplit(['\\', '/']).next().unwrap(), &p) };
+        for p in [r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe", r"D:\x\Antigravity IDE.exe", r"C:\a\language_server.exe", r"C:\a\language_server_windows_x64.exe",
+            r"C:\Programs\antigravity\resources\bin\agy-desktop-rtc.exe", "/Applications/Antigravity.app/Contents/MacOS/Electron"] { assert_eq!(w(p), Some(Other::Antigravity), "{p}"); }
+        for p in [r"C:\Program Files\WindowsApps\OpenAI.Codex_1\app\ChatGPT.exe", r"C:\Program Files\WindowsApps\OpenAI.Codex_1\app\resources\codex.exe"] { assert_eq!(w(p), Some(Other::ChatGpt), "{p}"); }
+        assert_eq!(w(r"C:\Google\Gemini\app-1\Gemini.exe"), Some(Other::Gemini));
+        assert_eq!(w(r"C:\Windows\explorer.exe"), None);
     }
 
     #[test]

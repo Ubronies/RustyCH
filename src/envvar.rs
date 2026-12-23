@@ -17,12 +17,20 @@ pub fn ours(port: u16) -> bool {
 
 pub fn set(on: bool, port: u16) -> Result<(), String> {
     let val = on.then(|| url(port));
-    for name in VARS {
-        let r = reg_set(HKEY_CURRENT_USER, KEY, name, val.as_deref());
-        if r != 0 { return Err(format!("Не удалось записать {name}: ошибка {r}")); }
-    }
+    VARS.iter().try_for_each(|name| write(name, val.as_deref()))?;
     broadcast();
     Ok(())
+}
+
+/// Одна переменная пользователя; None — убрать.
+pub fn set_one(name: &str, val: Option<&str>) -> Result<(), String> {
+    write(name, val)?;
+    broadcast();
+    Ok(())
+}
+
+fn write(name: &str, val: Option<&str>) -> Result<(), String> {
+    match reg_set(HKEY_CURRENT_USER, KEY, name, val) { 0 => Ok(()), r => Err(format!("Не удалось записать {name}: ошибка {r}")) }
 }
 
 /// Сказать Проводнику и программам, что переменные поменялись (новые окна терминала их увидят).
