@@ -118,9 +118,9 @@ pub fn run(hidden: bool, after: bool) {
     let w = MainWindow::new().expect("окно");
     wire(&w);
     w.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
-    use slint::winit_030::WinitWindowAccessor;
-    // система сменила тему (сама к вечеру или в настройках) — окно следом
-    w.window().on_winit_window_event(|_, e| {
+    // система сменила тему (сама к вечеру или в настройках) — окно следом; на Windows об этом говорит окно значка (`TrayCmd::Theme`)
+    #[cfg(target_os = "macos")]
+    slint::winit_030::WinitWindowAccessor::on_winit_window_event(w.window(), |_, e| {
         if matches!(e, slint::winit_030::winit::event::WindowEvent::ThemeChanged(_)) {
             slint::Timer::single_shot(Duration::ZERO, || if let Some(w) = win() { apply_theme(&w) });
         }
@@ -147,6 +147,8 @@ fn on_cmd(cmd: TrayCmd) {
         TrayCmd::Open => open(),
         TrayCmd::Check => { link::send(Cmd::Check); }
         TrayCmd::Quit => tray::exit_now(),
+        #[cfg(windows)]
+        TrayCmd::Theme => if let Some(w) = win() { apply_theme(&w); },
         TrayCmd::QuitAll => {
             // иначе сторож через 10 с поднимет мост обратно
             winsys::stop_supervisor();
@@ -179,10 +181,14 @@ fn backend(renderer: &str) -> slint::BackendSelector {
     })
 }
 
-/// Заголовок окна рисует система: сказать ей, какую тему выбрали. None — как в системе.
+/// Заголовок окна рисует система: сказать ей, какую тему выбрали. None — как в системе, это только для Mac: на Windows winit
+/// при None перекрашивает заголовок по любому сигналу системы, а выбор программы не помнит.
 fn title_theme() -> Option<slint::winit_030::winit::window::Theme> {
     use slint::winit_030::winit::window::Theme;
-    config::load().dark.map(|d| if d { Theme::Dark } else { Theme::Light })
+    let dark = config::load().dark;
+    #[cfg(windows)]
+    let dark = dark.or_else(|| Some(winsys::system_dark()));
+    dark.map(|d| if d { Theme::Dark } else { Theme::Light })
 }
 
 fn apply_theme(w: &MainWindow) {

@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TrayCmd { Open, Check, Quit, QuitAll }
+pub enum TrayCmd { Open, Check, Quit, QuitAll, Theme }
 
 const CLASS: &str = "RustyCH.tray";
 const WM_TRAY: u32 = WM_APP + 1;
@@ -230,6 +230,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             WM_CONTEXTMENU => unsafe { menu(h) },
             _ => {}
         },
+        // сменили тему, анимацию или что-то ещё: winit о теме на Windows молчит (проверено 24.12.2026), узнаём сами
+        WM_SETTINGCHANGE => send(TrayCmd::Theme),
         // Проводник перезапустился — значок пропал, ставим заново
         m if m != 0 && m == TASKBAR.with(Cell::get) => unsafe { apply(h, NIM_ADD) },
         _ => return unsafe { DefWindowProcW(h, msg, w, l) },
