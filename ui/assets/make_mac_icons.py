@@ -52,5 +52,8 @@ for rec in src["name"].names:
         rec.string = "RustyCH Icons"
     elif rec.nameID == 6:
         rec.string = "RustyCHIcons"
+# у исходного шрифта отступ слева (lsb) у всех значков 0, а не край рисунка: Slint верит ему и сдвигает значок влево
+for g, (adv, _) in src["hmtx"].metrics.items():
+    src["hmtx"][g] = (adv, getattr(src["glyf"][g], "xMin", 0))
 src.save(here / "mac-icons.ttf")
 print(f"mac-icons.ttf: {len(glyphs)} значков")
