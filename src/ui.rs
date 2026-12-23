@@ -68,10 +68,20 @@ thread_local! {
     static TRAFFIC: RefCell<traffic::Snapshot> = RefCell::new(Default::default());
     /// сколько замеров подряд Claude Desktop, Claude Code, Gemini ходят мимо моста
     static BYPASS: Cell<[u8; 3]> = const { Cell::new([0; 3]) };
+    /// HTTPS_PROXY пользователя (раз в 5 с, фоном: на Mac это запуск launchctl) — см. `read_env`
+    static ENV: RefCell<(bool, String)> = const { RefCell::new((false, String::new())) };
 }
 
 fn win() -> Option<MainWindow> { WIN.with(|w| w.borrow().as_ref().map(|w| w.clone_strong())) }
 fn snap() -> Option<Snap> { SNAP.with(|s| s.borrow().clone()) }
+
+/// HTTPS_PROXY пользователя: (ведёт в наш мост, а если нет — что там стоит).
+fn read_env(port: u16) -> (bool, String) {
+    let ours = envvar::ours(port);
+    (ours, if ours { String::new() } else { envvar::get("HTTPS_PROXY").unwrap_or_default() })
+}
+/// Перечитать сразу: при запуске и после того, как сами поменяли.
+fn refresh_env(port: u16) { ENV.with(|e| *e.borrow_mut() = read_env(port)); }
 
 /// Выполнить в потоке UI (из любого потока).
 fn later(f: impl FnOnce() + Send + 'static) { let _ = slint::invoke_from_event_loop(f); }
@@ -110,6 +120,7 @@ pub fn run(hidden: bool, after: bool) {
     tray::install(on_cmd);
     if after { tray::toast(&format!("RustyCH обновлён до {VERSION}"), "Мост обновится сам, когда Claude будет закрыт, или сразу кнопкой в «Настройках»"); }
     refresh_guard();
+    refresh_env(settings.port);
     tick();
     if !hidden { open(); }
     let timer = slint::Timer::default();
@@ -322,7 +333,7 @@ fn tick() {
     if n % 5 == 1 { refresh_traffic(s.port); }
     if crate::gemini::waiting() && let Err(e) = crate::gemini::sync(s.gemini, s.port) { journal::add(Level::Bad, e); }
     let g = GUARD.with(|g| g.borrow().clone());
-    let env_ok = envvar::ours(s.port);
+    let env_ok = ENV.with(|e| e.borrow().0);
     let guard_ok = g.ok();
     // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
     let st = status(sn.as_ref(), s.upstreams().len(), guard_ok, env_ok);
@@ -348,7 +359,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
         sn.as_ref().and_then(|x| x.proxies.get(i)).filter(|p| p.label == u.label())
     }).collect();
     let g = GUARD.with(|g| g.borrow().clone());
-    let env_on = envvar::ours(s.port);
+    let (env_on, env_current) = ENV.with(|e| e.borrow().clone());
     let guard_ok = g.ok();
     let st = status(sn.as_ref(), urls.len(), guard_ok, env_on);
 
@@ -420,7 +431,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     }.into());
     a.set_desktop_foreign(matches!(g.desktop, guard::Policy::Foreign(_)));
     a.set_env_on(env_on);
-    a.set_env_current(if env_on { String::new() } else { envvar::get("HTTPS_PROXY").unwrap_or_default() }.into());
+    a.set_env_current(env_current.into());
     a.set_mode(if s.mode == config::Mode::All { 1 } else { 0 });
     let gport = crate::gemini::port(s.port);
     let listening = sn.as_ref().is_some_and(|x| x.gemini_port == gport);
@@ -650,8 +661,11 @@ fn refresh_traffic(port: u16) {
     std::thread::spawn(move || {
         let t = traffic::snapshot(port);
         let s = config::load();
-        let bad = bypassing(&t, guard::policy_ours(port), envvar::ours(port), s.gemini);
+        let desktop_ours = guard::policy_ours(port);
+        let env = read_env(port);
+        let bad = bypassing(&t, desktop_ours, env.0, s.gemini);
         later(move || {
+            ENV.with(|e| *e.borrow_mut() = env);
             let mut n = BYPASS.with(Cell::get);
             for (i, (name, a)) in [("Claude Desktop", &t.desktop), ("Claude Code", &t.code), ("Gemini", &t.gemini)].into_iter().enumerate() {
                 n[i] = if bad[i] { n[i].saturating_add(1) } else { 0 };
@@ -680,13 +694,14 @@ fn refresh_guard() {
         let auto = winsys::autostart_state();
         // Desktop смотрит в наш мост (или в чужой прокси, который мы не трогаем); сменили порт — уже нет
         let desktop_ok = guard::policy_ours(s.port) || matches!(desktop, guard::Policy::Foreign(_));
-        // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe
-        let stale = on && ((exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
+        // Claude обновился и лежит в новой папке — правило UDP указывает на старый exe. На Mac такого правила нет:
+        // pf режет сети Anthropic всем, и где лежит Claude, защите всё равно
+        let stale = on && ((!MAC && exe.is_some() && (exe != s.guard_exe || !udp)) || !desktop_ok);
         // Mac: при входе macOS стирает /Library/Managed Preferences, служба защиты возвращает политику за ~10 с.
         // Окно, открытое при входе, попадало в этот промежуток и звало «обновите» на ровном месте
         let wiped = MAC && on && desktop == guard::Policy::None;
         // dev-сборка не спрашивает сама: её запускают для проверок
-        let ask = claude_updated(on, &exe, &s) && can_update() && winsys::screen_free();
+        let ask = !MAC && claude_updated(on, &exe, &s) && can_update() && winsys::screen_free();
         later(move || {
             let stale = if wiped && !POLICY_WAIT.replace(true) {
                 slint::Timer::single_shot(Duration::from_secs(20), refresh_guard);
@@ -872,6 +887,7 @@ fn wire(w: &MainWindow) {
             Ok(()) => journal::add(Level::Info, if on { "Claude Code направлен в мост (HTTPS_PROXY)" } else { "HTTPS_PROXY убран: Claude Code идёт мимо моста" }),
             Err(e) => journal::add(Level::Bad, e),
         }
+        refresh_env(port);
         if let Some(w) = win() { fill(&w); }
     });
     a.on_set_mode(|i| {
@@ -908,7 +924,11 @@ fn wire(w: &MainWindow) {
         tools(|t| { t.archive_busy = true; t.archive_msg.clear(); });
         std::thread::spawn(|| {
             let msg = match export::export() {
-                Ok(z) => format!("Сохранено: {} ({}, {})", z.path, bytes(z.bytes), plural(z.files as u64, "файл", "файла", "файлов")),
+                Ok(z) => {
+                    let mut m = format!("Сохранено: {} ({}, {}).", z.path, bytes(z.bytes), plural(z.files as u64, "файл", "файла", "файлов"));
+                    if z.skipped > 0 { m += &format!(" Не вошло файлов: {} — их держит другая программа, список в README.md внутри архива.", z.skipped); }
+                    m
+                }
                 Err(e) => e,
             };
             later(move || tools(|t| { t.archive_busy = false; t.archive_msg = msg; }));
@@ -931,6 +951,7 @@ fn wire(w: &MainWindow) {
             later(move || {
                 tools(|t| { t.clod_busy = false; t.clod_msg = msg; if let Ok(f) = r { t.clod = Some(f); } });
                 // политика Desktop и переменные могли поменяться
+                refresh_env(config::load().port);
                 refresh_guard();
             });
         });
@@ -1012,6 +1033,7 @@ fn wire(w: &MainWindow) {
                     config::update(|s| s.port = p);
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
+                    refresh_env(p);
                     if config::load().gemini { gemini_now(true, p); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
@@ -1052,7 +1074,8 @@ fn wire(w: &MainWindow) {
         match p {
             2 => refresh_guard(),
             3 => { scan_tools(); scan_clod(); }
-            5 => check_update(),
+            // check_update сразу и ставит: при выключенном автообновлении — только кнопкой «Проверить»
+            5 if config::load().auto_update => check_update(),
             _ => {}
         }
     });

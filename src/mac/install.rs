@@ -120,29 +120,29 @@ pub fn ask(text: &str, yes: &str) -> bool {
 
 /// `RustyCH --uninstall`: закрыть работающую копию и убрать всё, что программа меняла в системе:
 /// переменные прокси (иначе Claude Code упрётся в несуществующий мост), защиту pf и политику Desktop
-/// (иначе Claude без моста не выйдет к Anthropic), автозапуск, настройки, пароли в Keychain, сам бандл.
+/// (иначе Claude без моста не выйдет к Anthropic), автозапуск, настройки вместе с ключом, сам бандл.
 pub fn uninstall() {
     let port = crate::config::load().port;
     let guard_on = crate::guard::exists(crate::guard::RULE_NET) || matches!(crate::guard::policy(), crate::guard::Policy::Local(_));
     let note = if guard_on { "\n\nЗащита pf и прокси Claude Desktop от RustyCH тоже будут сняты — macOS попросит пароль администратора." } else { "" };
     if !ask(&format!("Удалить RustyCH?{note}"), "Удалить") { return; }
+    // защиту — первой: отказали в правах — не удаляем ничего, иначе политика Desktop вела бы в мёртвый мост
+    if guard_on && let Err(e) = crate::guard::apply(false, None, port) {
+        message(&format!("RustyCH не удалён: защита не снята ({e}).\n\nБез моста Claude остался бы с ней без сети. Запустите удаление ещё раз и введите пароль администратора."));
+        return;
+    }
     crate::tray::ask_running_to_quit();
     let _ = winsys::set_autostart(false);
     crate::link::stop();
     // агент и блок в ~/.zshenv — всегда; сами переменные снимет, только если они ведут в наш мост
     let _ = crate::envvar::set(false, port);
-    let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
-    crate::config::forget_secrets();
     let _ = std::fs::remove_dir_all(crate::config::dir());
     if let Some(app) = own_bundle().filter(|a| same(a, &installed_app())).or_else(|| installed_app().exists().then(installed_app)) {
         // свой бандл, пока он запущен, удалить можно, но аккуратнее — после выхода
         let _ = Command::new("/bin/sh").args(["-c", &format!("sleep 2; rm -rf {}", winsys::sh_quote(&app.to_string_lossy()))])
             .process_group(0).spawn();
     }
-    match guard_err {
-        None => message("RustyCH удалён."),
-        Some(e) => message(&format!("RustyCH удалён, но защита pf осталась ({e}).\n\nСнять вручную в Терминале:\nsudo pfctl -a com.apple/250.RustyCH -F all")),
-    }
+    message("RustyCH удалён.");
 }
 
 #[cfg(test)]

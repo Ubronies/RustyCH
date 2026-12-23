@@ -152,6 +152,11 @@ pub fn uninstall() {
         || matches!(crate::guard::policy(), crate::guard::Policy::Local(_));
     let note = if guard_on { "\n\nПравила брандмауэра и прокси Claude Desktop от RustyCH тоже будут сняты — Windows попросит права администратора." } else { "" };
     if message(&format!("Удалить RustyCH?{note}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    // защиту — первой: отказали в правах — не удаляем ничего, иначе политика Desktop вела бы в мёртвый мост
+    if guard_on && let Err(e) = crate::guard::apply(false, None, port) {
+        message(&format!("RustyCH не удалён: защита не снята ({e}).\n\nБез моста Claude остался бы с ней без сети. Запустите удаление ещё раз и согласитесь на права администратора."), MB_OK | MB_ICONWARNING);
+        return;
+    }
     crate::tray::ask_running_to_quit();
     // сначала автозапуск со сторожем: иначе сторож поднимет мост обратно и не даст удалить файлы
     let _ = winsys::set_autostart(false);
@@ -168,7 +173,6 @@ pub fn uninstall() {
     {
         let _ = crate::gemini::sync(false, port);
     }
-    let guard_err = if guard_on { crate::guard::apply(false, None, port).err() } else { None };
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());
     let _ = std::fs::remove_dir(rusty_inc()); // только если там больше нет моих программ
@@ -184,10 +188,7 @@ pub fn uninstall() {
     } else {
         let _ = std::fs::remove_dir_all(&dir);
     }
-    match guard_err {
-        None => message("RustyCH удалён.", MB_OK | MB_ICONINFORMATION),
-        Some(e) => message(&format!("RustyCH удалён, но правила брандмауэра остались ({e}).\n\nСнимите их в «Брандмауэр Защитника Windows → Дополнительные параметры → Правила для исходящих»: группа «RustyCH Guard»."), MB_OK | MB_ICONINFORMATION),
-    };
+    message("RustyCH удалён.", MB_OK | MB_ICONINFORMATION);
 }
 
 #[cfg(test)]

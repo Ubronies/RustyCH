@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -29,7 +28,7 @@ const CODE_CHATS: &[&str] = &["projects", "history.jsonl", "file-history", "todo
 /// Папки, которые не нужны для чтения переписки и бывают огромными.
 const SKIP_DIRS: &[&str] = &["node_modules"];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Archive {
     /// Полный путь к сохранённому ZIP.
     pub path: String,
@@ -41,7 +40,7 @@ pub struct Archive {
     pub skipped: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Progress {
     pub active: bool,
     /// Обработано байт исходных файлов.
@@ -365,7 +364,7 @@ fn readme(count: u32, skipped: &[String]) -> String {
     let (y, m, d, hh, mm, _) = civil(local_secs(SystemTime::now()));
     let mut s = format!(
         "# Локальные чаты Claude\n\n\
-Архив сохранён {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} программой Clod Helper. \
+Архив сохранён {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} программой RustyCH. \
 Файлов: {count}.\n\n\
 Здесь вся переписка, которая хранилась на компьютере: вкладка Code и задачи Cowork \
 в Claude Desktop и Claude Code в терминале. Чаты из облака (claude.ai) остаются в самом \

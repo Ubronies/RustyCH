@@ -30,10 +30,9 @@ features = [
     "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Networking_WinInet",
 ]
 
-# macOS: Keychain вместо DPAPI, значок в строке меню, шифр файла переноса (на Windows — CNG), время и сокеты
+# macOS: значок в строке меню, шифр настроек и файла переноса (на Windows — DPAPI и CNG), время и сокеты
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-security-framework = "3"
 tray-icon = { version = "0.21", default-features = false }
 sha2 = "0.10"
 aes-gcm = "0.10"

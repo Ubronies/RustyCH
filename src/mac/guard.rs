@@ -27,6 +27,9 @@ const DAEMON: &str = "/Library/LaunchDaemons/by.rusty.rustych.guard.plist";
 const PB: &str = "/usr/libexec/PlistBuddy";
 const PFCTL: &str = "/sbin/pfctl";
 
+/// Код `apply_elevated`: защита стоит, но служба, которая возвращает её после перезагрузки, не запустилась.
+pub const NO_DAEMON: i32 = 7;
+
 fn state() -> std::path::PathBuf { Path::new(DIR).join("guard.state") }
 fn rules_file() -> std::path::PathBuf { Path::new(DIR).join("guard.pf") }
 fn token_file() -> std::path::PathBuf { Path::new(DIR).join("pf.token") }
@@ -122,9 +125,14 @@ fn pf_on() -> Result<(), bool> {
         run(PFCTL, &["-q", "-f", "/etc/pf.conf"]);
     }
     if !run(PFCTL, &["-a", ANCHOR, "-f", &rules_file().to_string_lossy()]).0 { return Err(false); }
-    // pf со своим токеном: не мешает другим, кто тоже его включил
+    // pf со своим токеном: не мешает другим, кто тоже его включил. Прежний отдаём после нового: наоборот pf на миг
+    // выключился бы, а забытый держал бы его включённым и после снятия защиты
+    let old = std::fs::read_to_string(token_file()).ok();
     let (_, out) = run(PFCTL, &["-E"]);
-    if let Some(tok) = out.lines().find_map(|l| l.strip_prefix("Token : ")) { let _ = std::fs::write(token_file(), tok.trim()); }
+    if let Some(tok) = out.lines().find_map(|l| l.strip_prefix("Token : ")) {
+        let _ = std::fs::write(token_file(), tok.trim());
+        if let Some(t) = old { run(PFCTL, &["-X", t.trim()]); }
+    }
     Ok(())
 }
 
@@ -188,10 +196,13 @@ if [ -f "$DIR/guard.pf" ]; then
         [ -z "$({PFCTL} -sr 2>/dev/null)$({PFCTL} -sn 2>/dev/null)" ] && {PFCTL} -q -f /etc/pf.conf >/dev/null 2>&1
     fi
     {PFCTL} -a {ANCHOR} -f "$DIR/guard.pf" >/dev/null 2>&1
-    # прежний жетон отдать: иначе каждый запуск службы оставлял бы pf включённым лишний раз
-    [ -f "$DIR/pf.token" ] && {PFCTL} -X "$(cat "$DIR/pf.token")" >/dev/null 2>&1
+    # сначала новый жетон, потом отдать прежний: наоборот pf на миг выключился бы, а не отданный копился бы
+    old=$(cat "$DIR/pf.token" 2>/dev/null)
     tok=$({PFCTL} -E 2>&1 | sed -n 's/^Token : //p')
-    [ -n "$tok" ] && printf '%s' "$tok" > "$DIR/pf.token"
+    if [ -n "$tok" ]; then
+        printf '%s' "$tok" > "$DIR/pf.token"
+        [ -n "$old" ] && {PFCTL} -X "$old" >/dev/null 2>&1
+    fi
 fi
 if [ -f "$DIR/policy.url" ]; then
     url=$(cat "$DIR/policy.url")
@@ -245,7 +256,19 @@ fn install_daemon() -> bool {
     if !write(&restore_script(), &restore_sh(), 0o755) || !write(Path::new(DAEMON), &daemon_plist(), 0o644) { return false; }
     run("/usr/sbin/chown", &["root:wheel", &restore_script().to_string_lossy(), DAEMON]);
     run("/bin/launchctl", &["bootout", &format!("system/{DAEMON_LABEL}")]);
-    run("/bin/launchctl", &["bootstrap", "system", DAEMON]).0
+    // сразу после bootout launchd ещё отпускает прежнюю службу и может отказать — пробуем до 2 с
+    (0..5).any(|i| {
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(500)); }
+        run("/bin/launchctl", &["bootstrap", "system", DAEMON]).0
+    })
+}
+
+/// Записать в журнал и вернуть для окна: защита есть, но перезагрузку не переживёт.
+pub fn warn_no_daemon() -> String {
+    let t = "Защита включена, но только до перезагрузки: служба, которая её возвращает, не запустилась. Разрешите RustyCH \
+             в «Системные настройки → Основные → Объекты входа», потом снимите и включите защиту заново. Claude Desktop перезапустите";
+    crate::journal::add(crate::journal::Level::Warn, t);
+    t.into()
 }
 
 fn remove_daemon() {
@@ -276,9 +299,7 @@ pub fn apply_elevated(on: bool, _claude_exe: Option<&str>, port: Option<u16>) ->
     }
     if std::fs::write(state(), "RustyCH guard 1").is_err() { return 2; }
     run("/bin/chmod", &["644", &state().to_string_lossy()]);
-    // служба не встала — защита работает до перезагрузки; не ошибка
-    let _ = install_daemon();
-    0
+    if install_daemon() { 0 } else { NO_DAEMON }
 }
 
 /// Запустить себя с правами администратора (окно с паролем) и дождаться.
@@ -291,6 +312,7 @@ pub fn apply(on: bool, claude_exe: Option<&str>, port: u16) -> Result<(), String
         Some(2) => Err("Не удалось поставить правило pf для сетей Anthropic".into()),
         Some(4) => Err("Не удалось записать прокси для Claude Desktop в политику".into()),
         Some(6) => Err("Брандмауэр pf уже настроен другой программой (например, Zapret). Защиту не включаю, чтобы не стереть её правила".into()),
+        Some(c) if c == NO_DAEMON as u32 => Err(warn_no_daemon()),
         Some(c) => Err(format!("Ошибка {c}")),
     }
 }
@@ -316,6 +338,6 @@ mod tests {
         assert!(r.contains("block return out quick to <rustych_anthropic>"));
         assert!(restore_sh().contains(ANCHOR) && daemon_plist().contains(DAEMON_LABEL));
         let sh = restore_sh();
-        assert!(sh.find("-X").unwrap() < sh.find(" -E ").unwrap(), "старый жетон отдаётся до нового");
+        assert!(sh.find(" -E ").unwrap() < sh.find(" -X ").unwrap(), "старый жетон отдаётся после нового: pf не гаснет");
     }
 }

@@ -79,6 +79,15 @@ fn with_block(text: &str, add: Option<&str>) -> Option<String> {
     Some(out)
 }
 
+/// Файл настроек zsh. Пустой — только если его нет: не прочитался (права, не UTF-8) — ошибка,
+/// иначе наш блок лёг бы вместо всего, что там было.
+fn read_rc(p: &std::path::Path) -> Result<String, String> {
+    match std::fs::read_to_string(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r.map_err(|e| format!("{} не прочитался ({e}), блок RustyCH в нём не изменён", p.display())),
+    }
+}
+
 pub fn set(on: bool, port: u16) -> Result<(), String> {
     let u = url(port);
     // чужой HTTPS_PROXY (Clod Helper, свой прокси) при выключении не трогаем — только агент и блок
@@ -101,7 +110,7 @@ pub fn set(on: bool, port: u16) -> Result<(), String> {
     let rc = zshrc();
     if let Ok(old) = std::fs::read_to_string(&rc) && old.contains(BEGIN) && let Some(new) = with_block(&old, None) { let _ = std::fs::write(&rc, new); }
     let env = zshenv();
-    let old = std::fs::read_to_string(&env).unwrap_or_default();
+    let old = read_rc(&env)?;
     let new = with_block(&old, on.then_some(u.as_str())).ok_or("В ~/.zshenv блок RustyCH без строки конца — поправьте файл руками")?;
     if new != old {
         std::fs::write(&env, new).map_err(|e| format!("~/.zshenv не записался: {e}"))?;
@@ -125,6 +134,15 @@ mod tests {
         // начало без конца: файл не трогаем, а не стираем всё после метки
         let broken = format!("{BEGIN}\nexport X=1\nalias ll='ls -l'\n");
         assert!(with_block(&broken, None).is_none());
+    }
+
+    #[test]
+    fn unreadable_rc_is_an_error_not_an_empty_file() {
+        let p = std::env::temp_dir().join(format!("rustych-rc-{}", std::process::id()));
+        assert_eq!(read_rc(&p).unwrap(), "", "файла нет — пустой");
+        std::fs::write(&p, b"# \xcf\xf0\xe8\nexport A=1\n").unwrap(); // комментарий в CP1251
+        assert!(read_rc(&p).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

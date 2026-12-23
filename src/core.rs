@@ -219,7 +219,8 @@ impl Core {
 /// Строка прокси обратно (для хранения).
 pub fn url_of(u: &Upstream) -> String {
     let scheme = match u.kind { upstream::Kind::Http => "http", upstream::Kind::Socks5 => "socks5" };
-    let esc = |s: &str| s.replace('%', "%25").replace('@', "%40").replace(':', "%3A");
+    // пробел — тоже: `Upstream::parse` делит по нему «ip:порт логин:пароль»
+    let esc = |s: &str| s.replace('%', "%25").replace('@', "%40").replace(':', "%3A").replace(' ', "%20");
     let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
     if u.user.is_empty() { format!("{scheme}://{host}:{}", u.port) }
     else { format!("{scheme}://{}:{}@{host}:{}", esc(&u.user), esc(&u.pass), u.port) }
@@ -528,8 +529,10 @@ mod tests {
 
     #[test]
     fn url_roundtrip_and_ip_pick() {
-        let u = Upstream::parse("socks5://us%40er:p:ss@1.2.3.4:1080").unwrap();
-        assert_eq!(Upstream::parse(&url_of(&u)).unwrap(), u);
+        for s in ["socks5://us%40er:p:ss@1.2.3.4:1080", "1.2.3.4:1080 user:pa ss", "http://user:p%20%25@1.2.3.4:1080"] {
+            let u = Upstream::parse(s).unwrap();
+            assert_eq!(Upstream::parse(&url_of(&u)).unwrap(), u, "{s}");
+        }
         assert_eq!(pick_ip("203.0.113.7\n").as_deref(), Some("203.0.113.7"));
         assert_eq!(pick_ip("<html>"), None);
     }

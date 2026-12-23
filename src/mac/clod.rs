@@ -102,12 +102,8 @@ pub fn clean(port: u16) -> Result<Found, String> {
         match winsys::run_elevated(&exe, &format!("{ELEVATED_ARG} {port}")) {
             None => return Err("Пароль администратора не введён, ничего не изменено".into()),
             Some(0) => {}
+            Some(c) if c == crate::guard::NO_DAEMON as u32 => { crate::guard::warn_no_daemon(); }
             Some(c) => return Err(format!("Часть с правами администратора не сработала (код {c}), остальное не трогал")),
-        }
-        // защита RustyCH встала вместо защиты Clod Helper — запомнить, на какой Claude, как при включении кнопкой
-        if crate::guard::exists(crate::guard::RULE_NET) {
-            let exe = crate::claude_app::exe();
-            crate::config::update(|s| s.guard_exe = exe);
         }
     }
     // сначала агенты: мост Clod Helper — агент с KeepAlive, launchd поднял бы его сразу после остановки
@@ -152,7 +148,7 @@ pub fn clean_elevated(port: Option<u16>) -> i32 {
     run("/sbin/pfctl", &["-a", ANCHOR, "-F", "all"]);
     if let Ok(t) = std::fs::read_to_string(Path::new(ROOT_DIR).join("leak-guard.token")) { run("/sbin/pfctl", &["-X", t.trim()]); }
     let _ = std::fs::remove_dir_all(ROOT_DIR);
-    if had_guard && let Some(p) = port && crate::guard::apply_elevated(true, None, Some(p)) == 0 { return 0; }
+    if had_guard && let Some(p) = port && let r @ (0 | crate::guard::NO_DAEMON) = crate::guard::apply_elevated(true, None, Some(p)) { return r; }
     // своя защита не встала (pf занят другой программой) — хотя бы перевести Desktop на наш мост
     let mut code = 0;
     if desktop_is_clod() {

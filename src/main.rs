@@ -5,7 +5,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 // Системные модули: на Windows — src/*.rs, на macOS — src/mac/*.rs с тем же интерфейсом
-// (имя `winsys` осталось историческим: на Mac это launchd, Keychain, папки ~/Library).
+// (имя `winsys` осталось историческим: на Mac это launchd, папки ~/Library).
 mod bridge;
 #[cfg_attr(target_os = "macos", path = "mac/claude_app.rs")]
 mod claude_app;

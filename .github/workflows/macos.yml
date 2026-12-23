@@ -1,13 +1,15 @@
 # Сборка RustyCH для macOS: RustyCH-macos.zip (автообновление) и RustyCH-macos.dmg (скачать руками), Intel + Apple Silicon.
-# Вручную (Actions → macOS → Run workflow) и на каждую отправку в ветку macos — файл в артефактах прогона.
-# На метке v* — ещё и в релиз с этой меткой (релиз и .exe по-прежнему выкладываются как раньше).
+# Вручную (Actions → macOS → Run workflow) и на каждую отправку в main, кроме правок одних документов, — файл в артефактах прогона.
+# На метке v* — ещё и в релиз с этой меткой. Последним (Latest) релиз становится, когда в нём есть файлы обеих систем:
+# до этого кнопки «скачать» и автообновление смотрят на прошлый. RustyCH.exe собирается на Windows и прикладывается руками;
+# приложен раньше Mac-файлов — отметит этот прогон, позже — `gh release edit vX.Y.Z --latest`.
 name: macOS
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-    # ветка порта на Mac: каждая отправка собирается (ручной запуск GitHub видит только в основной ветке)
-    branches: [macos]
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
 permissions:
   contents: write
 jobs:
@@ -15,9 +17,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      # Rust на машинах GitHub уже стоит, цели под Intel и Apple Silicon добавляет build-mac.sh
       - run: cargo test
       - run: sh scripts/build-mac.sh
       - uses: actions/upload-artifact@v4
@@ -31,5 +31,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "" --latest=false
           gh release upload "$GITHUB_REF_NAME" dist/RustyCH-macos.zip dist/RustyCH-macos.dmg --clobber
+          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx 'RustyCH.exe'; then gh release edit "$GITHUB_REF_NAME" --latest; fi

@@ -38,11 +38,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde_json::{Map, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     /// Вход: куки, токены, сохранённый аккаунт.
     Login,
@@ -84,7 +82,7 @@ const CODE_CHATS: &[&str] = &[
     "history.jsonl",
 ];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct GroupInfo {
     pub id: Group,
     /// Claude Code (а не Claude Desktop).
@@ -93,36 +91,25 @@ pub struct GroupInfo {
     pub items: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Scan {
-    /// Найденные папки данных Claude Desktop.
-    pub desktop_dirs: Vec<String>,
-    /// Найден ли Claude Code (~/.claude.json или ~/.claude).
-    pub code_found: bool,
     pub groups: Vec<GroupInfo>,
     /// Claude Desktop сейчас запущен - перед очисткой его закроем.
     pub desktop_running: bool,
-    /// Claude Code, запущенный отдельно (терминал, VS Code): закроем,
-    /// если очищаем Claude Code или чаты, - иначе он запишет данные обратно.
-    pub cli_running: u32,
-    /// Локальные сессии вкладки Code и Cowork, которые остаются.
-    pub kept_sessions: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Running {
     pub desktop_running: bool,
     pub cli_running: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct WipeResult {
     pub removed_bytes: u64,
     pub removed_items: u32,
     /// Что удалить не удалось (путь - причина).
     pub failed: Vec<String>,
-    /// Claude Desktop был запущен и закрыт для очистки.
-    pub closed_desktop: bool,
     /// Архив локальных чатов, сохранённый перед их удалением.
     pub archive: Option<crate::tools::export::Archive>,
 }
@@ -894,20 +881,7 @@ pub fn scan_env(env: &Env) -> Scan {
         }
     }
     groups.sort_by_key(|g| (g.code, g.id));
-    let kept_sessions = env
-        .desktop_dirs
-        .iter()
-        .map(|d| count_sessions(&d.join("claude-code-sessions")) + count_sessions(&d.join("local-agent-mode-sessions")))
-        .sum();
-    Scan {
-        desktop_dirs: env.desktop_dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect(),
-        code_found: env.code_json.as_ref().is_some_and(|p| p.exists())
-            || env.code_dir.as_ref().is_some_and(|p| p.exists()),
-        groups,
-        desktop_running: false,
-        cli_running: 0,
-        kept_sessions,
-    }
+    Scan { groups, desktop_running: false }
 }
 
 /// Размеры папок - в несколько потоков: большие папки считаются параллельно.
@@ -928,22 +902,6 @@ fn sizes_parallel(all: &[Target]) -> Vec<Option<(u64, u32)>> {
         }
     });
     out.into_inner().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Сессии: файлы local_*.json на уровне <аккаунт>/<организация>.
-fn count_sessions(root: &Path) -> u32 {
-    let mut n = 0;
-    for acc in read_dir(root) {
-        for org in read_dir(&acc.path()) {
-            n += read_dir(&org.path())
-                .filter(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with("local_") && name.ends_with(".json")
-                })
-                .count() as u32;
-        }
-    }
-    n
 }
 
 // ─── Очистка ────────────────────────────────────────────────────────
@@ -1017,7 +975,7 @@ fn write_json(p: &Path, m: Map<String, Value>) -> Result<(), String> {
 pub fn wipe_env(env: &Env, include_desktop: bool, include_code: bool, include_chats: bool) -> WipeResult {
     let ids = account_ids(env);
     let mut res =
-        WipeResult { removed_bytes: 0, removed_items: 0, failed: Vec::new(), closed_desktop: false, archive: None };
+        WipeResult { removed_bytes: 0, removed_items: 0, failed: Vec::new(), archive: None };
     let wanted = |t: &Target| match (t.group, t.code) {
         (Group::Chats, _) => include_chats,
         (_, true) => include_code,
@@ -1416,11 +1374,9 @@ fn ask_desktop_to_quit(pids: &[u32]) {
 /// он сохраняет состояние и выходит; не вышел - завершаем), его Claude Code,
 /// а с `with_cli` - и отдельно запущенный Claude Code. Иначе работающая
 /// программа запишет аккаунт и id обратно сразу после очистки.
-/// Ok(true) - Claude Desktop был запущен.
-fn close_claude(env: &Env, with_cli: bool) -> Result<bool, String> {
+fn close_claude(env: &Env, with_cli: bool) -> Result<(), String> {
     let first = processes(env);
-    let was_running = !first.desktop.is_empty();
-    if was_running {
+    if !first.desktop.is_empty() {
         ask_desktop_to_quit(&first.desktop);
         if !wait_until(8, || !processes(env).desktop.is_empty()) {
             kill(&processes(env).desktop);
@@ -1447,7 +1403,7 @@ fn close_claude(env: &Env, with_cli: bool) -> Result<bool, String> {
     }
     // Процесс вышел, но система ещё отпускает его файлы.
     std::thread::sleep(Duration::from_millis(400));
-    Ok(was_running)
+    Ok(())
 }
 
 // ─── Для команд ─────────────────────────────────────────────────────
@@ -1457,7 +1413,6 @@ pub fn scan() -> Scan {
     let mut s = scan_env(&env);
     let r = running_env(&env);
     s.desktop_running = r.desktop_running;
-    s.cli_running = r.cli_running;
     s
 }
 
@@ -1496,7 +1451,7 @@ pub fn wipe(
         return Err("Сейчас сохраняется архив чатов - дождитесь его и нажмите «Очистить» снова".into());
     }
     // Desktop закрываем всегда: его вкладка Code пишет в данные Claude Code.
-    let closed = close_claude(&env, include_code || include_chats)?;
+    close_claude(&env, include_code || include_chats)?;
     crate::log!(
         "очистка данных Claude (Desktop: {include_desktop}, Code: {include_code}, чаты: {include_chats}, архив: {export})"
     );
@@ -1517,7 +1472,6 @@ pub fn wipe(
         None
     };
     let mut res = wipe_env(&env, include_desktop, include_code, include_chats);
-    res.closed_desktop = closed;
     res.archive = archive;
     forget_os_stores();
     if !res.failed.is_empty() {
@@ -1652,7 +1606,6 @@ mod tests {
         assert!(s.groups.iter().any(|g| g.id == Group::Login && !g.code));
         assert!(s.groups.iter().any(|g| g.id == Group::Cache && g.bytes >= 10));
         assert!(s.groups.iter().any(|g| g.code));
-        assert_eq!(s.kept_sessions, 1);
 
         // Только Desktop: Claude Code не тронут.
         let r = wipe_env(&env, true, false, false);
@@ -1708,7 +1661,6 @@ mod tests {
         // Повторная очистка - ничего не ломает и ничего не находит.
         let again = scan_env(&env);
         assert!(again.groups.iter().all(|g| g.id == Group::Chats), "остались только чаты: {:?}", again.groups);
-        assert_eq!(again.kept_sessions, 1);
 
         // Отдельно - локальные чаты: удаляются только по своему флагу.
         let r = wipe_env(&env, false, false, true);

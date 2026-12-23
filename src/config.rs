@@ -1,5 +1,5 @@
 //! Настройки на диске: %APPDATA%\RustyCH\settings.json (macOS — ~/Library/Application Support/RustyCH). Строки прокси
-//! (в них логин и пароль) хранятся зашифрованными DPAPI (macOS — ключом из Keychain) — расшифровать их может только
+//! (в них логин и пароль) хранятся зашифрованными DPAPI (macOS — ключом из `settings.key`) — расшифровать их может только
 //! этот пользователь на этом ПК.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -182,14 +182,10 @@ pub fn unseal(stored: &str) -> Option<String> {
 // Не в Связке ключей: она пускает к записи только программу с той же подписью (cdhash), а у RustyCH без
 // сертификата Apple подпись своя у каждой сборки, у копии моста она и вовсе недействительна (Info.plist
 // остался в бандле). Мост не мог прочесть ключ и видел пустой список прокси, а после обновления то же
-// случилось бы с окном. Ключ 0.5.4 из Связки окно один раз переносит в файл.
+// случилось бы с окном.
 
 #[cfg(target_os = "macos")]
 const PREFIX: &str = "kc:";
-#[cfg(target_os = "macos")]
-const KC_SERVICE: &str = "RustyCH";
-#[cfg(target_os = "macos")]
-const KC_ACCOUNT: &str = "settings-key";
 
 #[cfg(target_os = "macos")]
 fn key_file() -> PathBuf { dir().join("settings.key") }
@@ -215,7 +211,7 @@ fn write_key(p: &std::path::Path, key: &[u8; 32]) -> Option<()> {
 #[cfg(all(target_os = "macos", test))]
 fn kc_key(_create: bool) -> Option<[u8; 32]> { Some([7; 32]) }
 
-/// Ключ из файла; нет — перенести из Связки ключей (0.5.4) или создать (create = true).
+/// Ключ из файла; нет — создать (create = true).
 #[cfg(all(target_os = "macos", not(test)))]
 fn kc_key(create: bool) -> Option<[u8; 32]> {
     static KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
@@ -224,26 +220,13 @@ fn kc_key(create: bool) -> Option<[u8; 32]> {
     let p = key_file();
     let v = match read_key(&p) {
         Some(v) => v,
-        None => {
-            // Связку спрашивает только окно (из бандла): у копии моста подпись недействительна,
-            // macOS ей откажет или покажет окно с паролем без программы на экране
-            let old = crate::install::own_bundle().and_then(|_| {
-                security_framework::passwords::get_generic_password(KC_SERVICE, KC_ACCOUNT).ok()
-                    .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-            });
-            let v = match old {
-                Some(v) => v,
-                None if create => { let mut v = [0u8; 32]; getrandom::fill(&mut v).ok()?; v }
-                None => return None,
-            };
+        None if create => {
+            let mut v = [0u8; 32];
+            getrandom::fill(&mut v).ok()?;
             write_key(&p, &v)?;
-            // ключ перенесён: старая запись больше не нужна, мост пусть перечитает прокси
-            if old.is_some() {
-                let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT);
-                crate::link::send(crate::link::Cmd::Reload);
-            }
             v
         }
+        None => return None,
     };
     *k = Some(v);
     Some(v)
@@ -259,7 +242,7 @@ pub fn seal(plain: &str) -> String {
         let ct = Aes256Gcm::new(&key.into()).encrypt(&nonce.into(), plain.as_bytes()).ok()?;
         Some(format!("{PREFIX}{}", B64.encode([&nonce[..], &ct].concat())))
     })();
-    // shortcut: Keychain недоступна (запрет в «Связке ключей») — храним как есть, лучше так, чем потерять прокси
+    // shortcut: файл ключа не записался — храним как есть, лучше так, чем потерять прокси
     sealed.unwrap_or_else(|| plain.to_string())
 }
 
@@ -274,13 +257,6 @@ pub fn unseal(stored: &str) -> Option<String> {
     let (nonce, ct) = raw.split_at(12);
     let pt = Aes256Gcm::new(&kc_key(false)?.into()).decrypt(nonce.into(), ct).ok()?;
     String::from_utf8(pt).ok()
-}
-
-/// При удалении программы: убрать ключ (файл и запись 0.5.4 в Связке ключей; на Windows ключи DPAPI убирать не нужно).
-#[cfg(target_os = "macos")]
-pub fn forget_secrets() {
-    let _ = std::fs::remove_file(key_file());
-    let _ = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT);
 }
 
 /// Прокси из Clod Helper (%APPDATA%\Clod Helper\settings.json): основной, его резервы, потом прочие.
