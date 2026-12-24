@@ -207,7 +207,8 @@ fi
 if [ -f "$DIR/policy.url" ]; then
     url=$(cat "$DIR/policy.url")
     "$PB" -c "Print :egressProxyPacUrl" "$POLICY" >/dev/null 2>&1 && exit 0
-    cur=$("$PB" -c "Print :egressProxyUrl" "$POLICY" 2>/dev/null)
+    # файла нет — PlistBuddy пишет об этом в обычный вывод: смотрим на код, иначе примем его слова за чужой адрес
+    cur=$("$PB" -c "Print :egressProxyUrl" "$POLICY" 2>/dev/null) || cur=
     if [ -z "$cur" ]; then
         /bin/mkdir -p "/Library/Managed Preferences"
         "$PB" -c "Delete :egressProxyUrl" "$POLICY" >/dev/null 2>&1
@@ -338,6 +339,7 @@ mod tests {
         assert!(r.contains("block return out quick to <rustych_anthropic>"));
         assert!(restore_sh().contains(ANCHOR) && daemon_plist().contains(DAEMON_LABEL));
         let sh = restore_sh();
+        assert!(sh.contains("2>/dev/null) || cur=\n"), "стёртый целиком файл политики служба создаёт заново");
         assert!(sh.find(" -E ").unwrap() < sh.find(" -X ").unwrap(), "старый жетон отдаётся после нового: pf не гаснет");
     }
 }
