@@ -3,6 +3,7 @@
 #
 #   sh scripts/build-mac.sh            — универсальная сборка (Intel + Apple Silicon)
 #   sh scripts/build-mac.sh --native   — только под этот Mac (быстрее, для проверок)
+#   sh scripts/build-mac.sh --from DIR — из готовых DIR/<цель>/RustyCH: в CI их собирают две машины сразу
 #
 # Подпись: самоподписанный сертификат «RustyCH Self-Signed» из связки ключей, если он есть, иначе ad-hoc.
 # Доверия Gatekeeper ни то ни другое не даёт (нужен платный Developer ID), но постоянный сертификат
@@ -18,12 +19,17 @@ if [ "${1:-}" = "--native" ]; then
     cargo build --release
     BIN=target/release/RustyCH
 else
-    rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null
-    cargo build --release --target x86_64-apple-darwin
-    cargo build --release --target aarch64-apple-darwin
+    if [ "${1:-}" = "--from" ]; then
+        INTEL="$2/x86_64-apple-darwin/RustyCH"; ARM="$2/aarch64-apple-darwin/RustyCH"
+    else
+        rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null
+        cargo build --release --target x86_64-apple-darwin
+        cargo build --release --target aarch64-apple-darwin
+        INTEL=target/x86_64-apple-darwin/release/RustyCH; ARM=target/aarch64-apple-darwin/release/RustyCH
+    fi
     mkdir -p target/universal
-    lipo -create -output target/universal/RustyCH \
-        target/x86_64-apple-darwin/release/RustyCH target/aarch64-apple-darwin/release/RustyCH
+    lipo -create -output target/universal/RustyCH "$INTEL" "$ARM"
+    chmod +x target/universal/RustyCH # через артефакты CI права не доходят
     BIN=target/universal/RustyCH
 fi
 
@@ -31,13 +37,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/RustyCH"
 
-# иконка .icns из logo-source.png (1024 px)
+# иконка .icns из logo-source.png (1024 px). У Apple подложка занимает 824 точки из 1024, остальное — поля:
+# без них иконка в Dock и Finder крупнее соседних
 ICONSET=$(mktemp -d)/RustyCH.iconset
 mkdir -p "$ICONSET"
+LOGO="$ICONSET/../logo.png"
+sips -Z 832 ui/assets/logo-source.png --out "$LOGO" >/dev/null
+sips -p 1024 1024 "$LOGO" >/dev/null
 for s in 16 32 128 256 512; do
-    sips -z $s $s ui/assets/logo-source.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+    sips -z $s $s "$LOGO" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
     d=$((s * 2))
-    sips -z $d $d ui/assets/logo-source.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+    sips -z $d $d "$LOGO" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/RustyCH.icns"
 
@@ -46,6 +56,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ru</string>
 	<key>CFBundleName</key>
 	<string>RustyCH</string>
 	<key>CFBundleDisplayName</key>

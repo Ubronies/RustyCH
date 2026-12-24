@@ -1,5 +1,6 @@
 //! Значок в трее: логотип (ui/assets/tray.bin, делает make_icons.py) и точка состояния в углу.
 //! Без точки — IP закреплён и прокси отвечает; янтарь — на резерве или через VPN; красный — Claude без сети.
+//! На Mac значок одноцветный, как просит Apple: там вместо цвета форма точки (`mask`).
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -21,6 +22,7 @@ fn logo(s: i32) -> (Vec<u32>, i32) {
 }
 
 /// ARGB (premultiplied) пиксели и их размер.
+#[cfg(any(windows, test))]
 pub fn pixels(state: State, s: i32) -> (Vec<u32>, i32) {
     let (mut px, s) = logo(s);
     let (r, g, b) = match state { State::Good => return (px, s), State::Warn => (0xf0, 0xa0, 0x3c), State::Bad => (0xe5, 0x48, 0x4d) };
@@ -49,16 +51,29 @@ pub fn pixels(state: State, s: i32) -> (Vec<u32>, i32) {
 #[cfg(windows)]
 pub fn render(state: State, s: i32) -> HICON { let (px, s) = pixels(state, s); make_icon(&px, s) }
 
-/// macOS: значок строки меню из тех же пикселей (RGBA без умножения на альфу).
+/// macOS: одноцветный дракон без подложки, только прозрачность s×s — красит его сама система под строку меню.
+/// Состояние — формой в углу: кольцо — на резерве или через VPN, сплошная точка — Claude без сети.
+#[cfg(any(target_os = "macos", test))]
+fn mask(state: State, s: i32) -> Vec<u8> {
+    let (px, n) = logo(s + 4); // поля подложки вокруг дракона не нужны: берём на размер больше и режем края
+    let (left, top) = ((n - s) / 2, (n - s) / 4); // дракон в логотипе чуть выше середины
+    let (c, r) = (s as f32 * 0.8, s as f32 * 0.15);
+    (0..s * s).map(|i| {
+        let (x, y) = (i % s, i / s);
+        let p = px[((y + top) * n + x + left) as usize];
+        let light = (p >> 16 & 0xff).max(p >> 8 & 0xff).max(p & 0xff) as f32;
+        let a = ((light - 48.0) / 160.0).clamp(0.0, 1.0); // тёмно-синий фон логотипа — пусто
+        if state == State::Good { return (a * 255.0) as u8; }
+        let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+        let cov = |rad: f32| (rad - d + 0.5).clamp(0.0, 1.0);
+        let hole = if state == State::Warn { cov(r - 2.0) } else { 0.0 };
+        ((a * (1.0 - cov(r + 2.0))).max(cov(r) - hole) * 255.0) as u8
+    }).collect()
+}
+
 #[cfg(target_os = "macos")]
 pub fn render(state: State, s: i32) -> tray_icon::Icon {
-    let (px, s) = pixels(state, s);
-    let rgba: Vec<u8> = px.iter().flat_map(|&p| {
-        let a = p >> 24;
-        let un = |c: u32| if a == 0 { 0 } else { ((c * 255 + a / 2) / a).min(255) as u8 };
-        [un(p >> 16 & 0xff), un(p >> 8 & 0xff), un(p & 0xff), a as u8]
-    }).collect();
-    tray_icon::Icon::from_rgba(rgba, s as u32, s as u32).expect("значок")
+    tray_icon::Icon::from_rgba(mask(state, s).into_iter().flat_map(|a| [0, 0, 0, a]).collect(), s as u32, s as u32).expect("значок")
 }
 
 /// Значок из ARGB-пикселей (прозрачность — альфа-канал, маска пустая). Из RustyRAM.
@@ -102,6 +117,21 @@ mod tests {
         #[cfg(windows)]
         assert!(!render(State::Bad, 16).is_null());
         #[cfg(target_os = "macos")]
-        let _ = render(State::Bad, 16);
+        let _ = render(State::Bad, 36);
+    }
+
+    #[test]
+    fn mac_icon_shows_the_state_by_shape() {
+        let at = |st, x: usize, y: usize| mask(st, 36)[y * 36 + x];
+        assert_eq!(at(State::Good, 0, 0), 0, "подложки нет");
+        assert!(mask(State::Good, 36).iter().any(|&a| a == 255), "дракон есть");
+        assert_eq!(at(State::Bad, 28, 28), 255, "без сети — сплошная точка");
+        assert_eq!(at(State::Warn, 28, 28), 0, "резерв — кольцо, внутри пусто");
+        assert_eq!(at(State::Warn, 28, 33), 255, "само кольцо");
+        if let Some(dir) = std::env::var_os("MASK_OUT") {
+            for (n, st) in [("good", State::Good), ("warn", State::Warn), ("bad", State::Bad)] {
+                std::fs::write(std::path::Path::new(&dir).join(n), mask(st, 36)).unwrap();
+            }
+        }
     }
 }

@@ -117,12 +117,19 @@ pub fn run(hidden: bool, after: bool) {
     }
     let w = MainWindow::new().expect("окно");
     wire(&w);
-    w.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    w.window().on_close_requested(|| {
+        #[cfg(target_os = "macos")]
+        tray::in_dock(false);
+        slint::CloseRequestResponse::HideWindow
+    });
     // система сменила тему (сама к вечеру или в настройках) — окно следом; на Windows об этом говорит окно значка (`TrayCmd::Theme`)
     #[cfg(target_os = "macos")]
     slint::winit_030::WinitWindowAccessor::on_winit_window_event(w.window(), |_, e| {
-        if matches!(e, slint::winit_030::winit::event::WindowEvent::ThemeChanged(_)) {
-            slint::Timer::single_shot(Duration::ZERO, || if let Some(w) = win() { apply_theme(&w) });
+        use slint::winit_030::winit::event::WindowEvent;
+        match e {
+            WindowEvent::ThemeChanged(_) => slint::Timer::single_shot(Duration::ZERO, || if let Some(w) = win() { apply_theme(&w) }),
+            WindowEvent::Focused(true) => slint::Timer::single_shot(Duration::ZERO, tray::app_menu),
+            _ => {}
         }
         slint::winit_030::EventResult::Propagate
     });
@@ -153,9 +160,13 @@ fn on_cmd(cmd: TrayCmd) {
             // иначе сторож через 10 с поднимет мост обратно
             winsys::stop_supervisor();
             link::stop();
-            journal::add(Level::Info, "Мост остановлен из трея");
+            journal::add(Level::Info, if cfg!(target_os = "macos") { "Мост остановлен из строки меню" } else { "Мост остановлен из трея" });
             tray::exit_now()
         }
+        #[cfg(target_os = "macos")]
+        TrayCmd::Settings => { open(); if let Some(w) = win() { w.global::<App>().invoke_go(5); } }
+        #[cfg(target_os = "macos")]
+        TrayCmd::About => { open(); if let Some(w) = win() { w.global::<App>().set_about_open(true); } }
     }
 }
 
@@ -165,7 +176,7 @@ fn open() {
     apply_theme(&w); // пока окна не было, система могла сменить тему
     fill(&w);
     #[cfg(target_os = "macos")]
-    w.set_win_height(tray::fit_height(800.0));
+    { w.set_win_height(tray::fit_height(800.0)); tray::in_dock(true); }
     let _ = w.show();
     w.window().set_minimized(false);
     #[cfg(target_os = "macos")]
@@ -191,11 +202,19 @@ fn title_theme() -> Option<slint::winit_030::winit::window::Theme> {
     dark.map(|d| if d { Theme::Dark } else { Theme::Light })
 }
 
+/// Текст на цвете акцента Mac: белый, пока контраст хотя бы 3:1; на жёлтом, оранжевом и зелёном — чёрный.
+#[cfg(any(target_os = "macos", test))]
+fn ink_on(c: slint::Color) -> slint::Color {
+    let lin = |v: u8| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+    let light = 0.2126 * lin(c.red()) + 0.7152 * lin(c.green()) + 0.0722 * lin(c.blue());
+    if 1.05 / (light + 0.05) >= 3.0 { slint::Color::from_rgb_u8(255, 255, 255) } else { slint::Color::from_rgb_u8(0, 0, 0) }
+}
+
 fn apply_theme(w: &MainWindow) {
     use slint::winit_030::WinitWindowAccessor;
     let t = w.global::<Theme>();
     #[cfg(target_os = "macos")]
-    if let Some(c) = tray::accent_color() { t.set_mac_accent(c); }
+    if let Some(c) = tray::accent_color() { t.set_mac_accent(c); t.set_mac_on_accent(ink_on(c)); }
     t.set_win10(winsys::is_win10());
     t.set_mac(cfg!(target_os = "macos"));
     let dark = config::load().dark;
@@ -1223,6 +1242,15 @@ fn wire(w: &MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_text_reads_on_every_mac_accent() {
+        let ink = |r, g, b| super::ink_on(slint::Color::from_rgb_u8(r, g, b)).red();
+        // синий, фиолетовый, розовый, красный, графит
+        for (r, g, b) in [(0, 122, 255), (165, 80, 167), (247, 79, 158), (255, 82, 87), (140, 140, 140)] { assert_eq!(ink(r, g, b), 255, "{r} {g} {b}"); }
+        // оранжевый, жёлтый, зелёный
+        for (r, g, b) in [(247, 130, 27), (255, 198, 0), (98, 186, 70)] { assert_eq!(ink(r, g, b), 0, "{r} {g} {b}"); }
+    }
 
     #[test]
     fn russian_plurals() {

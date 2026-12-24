@@ -219,7 +219,7 @@ export component Toggle inherits Rectangle {
         x: root.on ? root.width - self.width - self.inset : self.inset;
         y: (root.height - self.height) / 2;
         border-radius: self.height / 2;
-        background: Theme.mac || root.on ? Theme.on-accent : Theme.strong-stroke;
+        background: Theme.mac ? #ffffff : root.on ? Theme.on-accent : Theme.strong-stroke;
         drop-shadow-blur: Theme.mac ? 2px : 0px;
         drop-shadow-offset-y: Theme.mac ? 1px : 0px;
         drop-shadow-color: #00000040;

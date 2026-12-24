@@ -192,8 +192,8 @@ component NavItem inherits Rectangle {
         padding-left: 6px; padding-right: 8px; spacing: 8px;
         VerticalLayout { alignment: center; Rectangle {
             width: 20px; height: 20px; border-radius: 5px;
-            background: root.active ? #ffffff40 : root.tile;
-            Icon { glyph: root.glyph; color: #ffffff; font-size: 13px; }
+            background: root.active ? Theme.on-accent.with-alpha(0.25) : root.tile;
+            Icon { glyph: root.glyph; color: root.active ? Theme.on-accent : #ffffff; font-size: 13px; }
         } }
         Label { text: root.text; horizontal-stretch: 1; color: root.active ? Theme.on-accent : Theme.text; }
         // on the accent row a coloured dot gets a white rim, so red or green still reads
@@ -1041,7 +1041,7 @@ component Settings inherits VerticalLayout {
         tr := VerticalLayout {
             Row {
                 glyph: "\u{E8DE}";
-                title: "Перенос на другой ПК";
+                title: Theme.mac ? "Перенос на другой компьютер" : "Перенос на другой ПК";
                 sub: "Прокси, закреплённый IP и режим — одним файлом под паролем. Без пароля файл не открыть, пароль не восстановить.";
             }
             HorizontalLayout { padding-left: 62px; padding-right: 16px; padding-bottom: 12px; spacing: 8px;

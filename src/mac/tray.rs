@@ -4,6 +4,10 @@
 //! Повторное открытие уже запущенной программы (двойной щелчок по RustyCH.app, Spotlight, Launchpad) macOS
 //! шлёт событием «reopen», а не новым процессом — на него тоже показываем окно: значок в строке меню
 //! macOS прячет, когда значков больше, чем помещается.
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::{Bool, NSObjectProtocol}};
+use objc2_foundation::{NSError, NSString};
+use objc2_user_notifications::*;
 use std::cell::RefCell;
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -13,7 +17,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TrayCmd { Open, Check, Quit, QuitAll }
+pub enum TrayCmd { Open, Check, Quit, QuitAll, Settings, About }
 
 type Handler = Box<dyn Fn(TrayCmd)>;
 
@@ -88,7 +92,7 @@ const MENU: &[(&str, &str, Option<TrayCmd>)] = &[
     ("open", "Открыть RustyCH", Some(TrayCmd::Open)),
     ("check", "Проверить прокси", Some(TrayCmd::Check)),
     ("", "", None),
-    ("quit", "Закрыть окно (мост работает)", Some(TrayCmd::Quit)),
+    ("quit", "Выйти, мост оставить", Some(TrayCmd::Quit)),
     ("quitall", "Остановить мост и выйти", Some(TrayCmd::QuitAll)),
 ];
 
@@ -97,11 +101,40 @@ pub fn install(on_cmd: impl Fn(TrayCmd) + 'static) {
     HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(on_cmd)));
     MenuEvent::set_event_handler(Some(|e: MenuEvent| {
         let id = e.id().0.clone();
-        if let Some(cmd) = MENU.iter().find(|m| m.0 == id).and_then(|m| m.2) {
+        let own = match id.as_str() { "settings" => Some(TrayCmd::Settings), "about" => Some(TrayCmd::About), _ => None };
+        if let Some(cmd) = own.or_else(|| MENU.iter().find(|m| m.0 == id).and_then(|m| m.2)) {
             let _ = slint::invoke_from_event_loop(move || send(cmd));
         }
     }));
     slint::Timer::single_shot(Duration::ZERO, create);
+}
+
+/// Меню программы вверху экрана: по-русски, с ⌘W, ⌘M и ⌘,. Slint при каждом выходе окна вперёд ставит своё, английское
+/// и без них, поэтому зовём сразу после него (`ui::run`, событие Focused).
+pub fn app_menu() {
+    use tray_icon::menu::{Submenu, accelerator::{Accelerator, Code, Modifiers}};
+    thread_local! {
+        static BAR: Option<Menu> = {
+            let line = PredefinedMenuItem::separator;
+            let app = Submenu::with_items("RustyCH", true, &[
+                &MenuItem::with_id("about", "О программе RustyCH", true, None), &line(),
+                &MenuItem::with_id("settings", "Настройки…", true, Some(Accelerator::new(Some(Modifiers::SUPER), Code::Comma))), &line(),
+                &PredefinedMenuItem::hide(Some("Скрыть RustyCH")), &PredefinedMenuItem::hide_others(Some("Скрыть остальные")),
+                &PredefinedMenuItem::show_all(Some("Показать все")), &line(),
+                &PredefinedMenuItem::quit(Some("Завершить RustyCH")),
+            ]);
+            let window = Submenu::with_items("Окно", true, &[&PredefinedMenuItem::close_window(Some("Закрыть")), &PredefinedMenuItem::minimize(Some("Свернуть"))]);
+            app.and_then(|a| Menu::with_items(&[&a, &window?])).ok()
+        };
+    }
+    BAR.with(|m| if let Some(m) = m { m.init_for_nsapp(); });
+}
+
+/// Пока окно открыто, программа есть в Dock и ⌘Tab; без окна — только значок в строке меню.
+pub fn in_dock(on: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy as Policy};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    NSApplication::sharedApplication(mtm).setActivationPolicy(if on { Policy::Regular } else { Policy::Accessory });
 }
 
 objc2::define_class!(
@@ -122,7 +155,7 @@ objc2::define_class!(
 /// Событие «reopen» ('aevt'/'rapp') → показать окно. Ставим, когда цикл событий уже идёт: иначе AppKit
 /// при запуске поставил бы поверх свой обработчик.
 fn handle_reopen() {
-    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel};
+    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
     let Some(mtm) = MainThreadMarker::new() else { return };
     // SAFETY: init у NSObject; обработчик живёт до конца процесса (forget)
     let h: Retained<Reopen> = unsafe { msg_send![Reopen::alloc(mtm), init] };
@@ -143,9 +176,10 @@ pub fn activate() {
 
 /// Заголовок окна как у приложений Apple: прозрачный, без надписи, содержимое уходит под него,
 /// и светофор ложится на боковую панель. Тянуть окно — за полосу сверху (App.drag-window).
+/// Первый щелчок по окну на заднем плане только выводит его вперёд: winit без просьбы отдал бы его кнопке под курсором.
 pub fn unified_titlebar(a: slint::winit_030::winit::window::WindowAttributes) -> slint::winit_030::winit::window::WindowAttributes {
     use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
-    a.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    a.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true).with_accepts_first_mouse(false)
 }
 
 /// Цвет акцента из «Системных настроек → Оформление» (синий, фиолетовый…), в sRGB.
@@ -169,19 +203,20 @@ pub fn fit_height(want: f32) -> f32 {
 
 fn create() {
     handle_reopen();
+    listen_notes();
     let menu = Menu::new();
     for &(id, text, _) in MENU {
         let _ = if id.is_empty() { menu.append(&PredefinedMenuItem::separator()) } else { menu.append(&MenuItem::with_id(id, text, true, None)) };
     }
     let (icon, tip) = ICON.with(|i| i.borrow().clone()).unwrap_or_else(|| (crate::trayicon::render(crate::trayicon::State::Good, icon_size()), "RustyCH".into()));
-    match TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon).with_tooltip(tip).build() {
+    match TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon).with_icon_as_template(true).with_tooltip(tip).build() {
         Ok(t) => TRAY.with(|c| *c.borrow_mut() = Some(t)),
         Err(e) => crate::journal::add(crate::journal::Level::Bad, format!("Значок в строке меню не появился: {e}")),
     }
 }
 
-/// Размер значка в пикселях: 22 pt строки меню на Retina.
-pub fn icon_size() -> i32 { 44 }
+/// Размер значка в пикселях: tray-icon рисует его высотой 18 pt, на Retina это 36.
+pub fn icon_size() -> i32 { 36 }
 
 /// Новый значок и подсказка.
 pub fn set_status(icon: Icon, tip: &str) {
@@ -192,11 +227,71 @@ pub fn set_status(icon: Icon, tip: &str) {
     });
 }
 
-/// Системное уведомление (Центр уведомлений).
+objc2::define_class!(
+    // SAFETY: NSObject без своих полей
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RustyCHNotes"]
+    struct Notes;
+
+    unsafe impl NSObjectProtocol for Notes {}
+
+    unsafe impl UNUserNotificationCenterDelegate for Notes {
+        /// Показывать, даже когда окно программы впереди.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(&self, _center: &UNUserNotificationCenter, _note: &UNNotification, done: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+            done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+        }
+
+        /// Щелчок по уведомлению — показать окно.
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn clicked(&self, _center: &UNUserNotificationCenter, _answer: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
+            let _ = slint::invoke_from_event_loop(|| send(TrayCmd::Open));
+            done.call(());
+        }
+    }
+);
+
+/// Программу без .app (`cargo run`) macOS за обращение к уведомлениям роняет.
+fn notes() -> Option<Retained<UNUserNotificationCenter>> {
+    crate::install::own_bundle().map(|_| UNUserNotificationCenter::currentNotificationCenter())
+}
+
+/// Слушать щелчки и сразу спросить разрешение: важное («Claude без сети») приходит, когда окна уже нет.
+fn listen_notes() {
+    use objc2::{AnyThread, msg_send, runtime::ProtocolObject};
+    let Some(center) = notes() else { return };
+    // SAFETY: init у NSObject; центр держит делегата слабо, поэтому не отпускаем (forget)
+    let d: Retained<Notes> = unsafe { msg_send![Notes::alloc(), init] };
+    center.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+    std::mem::forget(d);
+    center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &RcBlock::new(|_: Bool, _: *mut NSError| {}));
+}
+
+/// Системное уведомление от имени RustyCH. Человек запретил — молчим; не дала сама macOS (подпись не от Apple) —
+/// через osascript, тогда оно от «Редактора скриптов».
 pub fn toast(title: &str, text: &str) {
-    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    let script = format!("display notification {} with title \"RustyCH\" subtitle {}", q(text), q(title));
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
+    fn by_script(title: &str, text: &str) {
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let script = format!("display notification {} with title \"RustyCH\" subtitle {}", q(text), q(title));
+        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
+    }
+    let Some(center) = notes() else { return by_script(title, text) };
+    let (title, text, c) = (title.to_string(), text.to_string(), center.clone());
+    center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &RcBlock::new(move |ok: Bool, _: *mut NSError| {
+        if ok.as_bool() {
+            let note = UNMutableNotificationContent::new();
+            note.setTitle(&NSString::from_str(&title));
+            note.setBody(&NSString::from_str(&text));
+            // имя — заголовок: повтор того же заменяет прошлое, а не копится
+            let r = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&title), &note, None);
+            return c.addNotificationRequest_withCompletionHandler(&r, None);
+        }
+        let (title, text) = (title.clone(), text.clone());
+        c.getNotificationSettingsWithCompletionHandler(&RcBlock::new(move |s: std::ptr::NonNull<UNNotificationSettings>| {
+            // SAFETY: настройки живы до конца вызова
+            if unsafe { s.as_ref() }.authorizationStatus() != UNAuthorizationStatus::Denied { by_script(&title, &text); }
+        }));
+    }));
 }
 
 /// Завершиться сразу (настройки уже на диске — пишутся при каждом изменении).

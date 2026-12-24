@@ -10,16 +10,57 @@ on:
     tags: ["v*"]
     branches: [main]
     paths-ignore: ["**.md", "docs/**"]
+# Тесты, Intel и Apple Silicon — на трёх машинах сразу; собранные зависимости берём с прошлого раза.
 permissions:
-  contents: write
+  contents: read
 jobs:
-  build:
+  test:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Rust на машинах GitHub уже стоит, цели под Intel и Apple Silicon добавляет build-mac.sh
-      - run: cargo test
-      - run: sh scripts/build-mac.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: test-
+      # зависимости тестам быстрыми не нужны, а собираются так заметно скорее
+      - run: cargo test --config 'profile.dev.package."*".opt-level=1'
+  bin:
+    strategy:
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: ${{ matrix.target }}-
+      # Rust на машинах GitHub уже стоит
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/RustyCH
+          retention-days: 1
+  build:
+    needs: [test, bin]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+          pattern: '*-apple-darwin'
+      - run: sh scripts/build-mac.sh --from bin
       - uses: actions/upload-artifact@v4
         with:
           name: RustyCH-macos
