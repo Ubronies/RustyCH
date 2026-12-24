@@ -34,13 +34,23 @@ pub fn is_installed() -> bool { std::env::current_exe().is_ok_and(|e| same(&e, &
 /// Сборка разработчика (target\debug|release) — её не ставим.
 pub fn is_dev_build() -> bool { std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase().contains(r"\target\")) }
 
+/// Через Shell.Application, а не WScript.Shell: тот не сохраняет ярлык с русским именем, если язык системы другой.
+/// Правит только готовый файл, поэтому новый сначала создаём пустым.
 fn shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<(), String> {
+    let new = !lnk.exists();
+    if new { std::fs::write(lnk, b"").map_err(|e| format!("ярлык не создался: {e}"))?; }
+    let r = fill_shortcut(lnk, target, args, desc);
+    if new && r.is_err() { let _ = std::fs::remove_file(lnk); }
+    r
+}
+
+fn fill_shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<(), String> {
+    let q = |p: Option<&std::ffi::OsStr>| ps_quote(&p.unwrap_or_default().to_string_lossy());
+    let exe = q(Some(target.as_os_str()));
     let script = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; $s.Arguments = {}; \
-         $s.WorkingDirectory = {}; $s.IconLocation = {}; $s.Description = {}; $s.Save()",
-        ps_quote(&lnk.to_string_lossy()), ps_quote(&target.to_string_lossy()), ps_quote(args),
-        ps_quote(&target.parent().unwrap_or(Path::new(".")).to_string_lossy()),
-        ps_quote(&format!("{},0", target.display())), ps_quote(desc),
+        "$ErrorActionPreference = 'Stop'; $s = (New-Object -ComObject Shell.Application).NameSpace({}).ParseName({}).GetLink; \
+         $s.Path = {exe}; $s.Arguments = {}; $s.WorkingDirectory = {}; $s.SetIconLocation({exe}, 0); $s.Description = {}; $s.Save()",
+        q(lnk.parent().map(Path::as_os_str)), q(lnk.file_name()), ps_quote(args), q(target.parent().map(Path::as_os_str)), ps_quote(desc),
     );
     let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(NO_WINDOW).output().map_err(|e| format!("PowerShell не запустился: {e}"))?;
@@ -193,6 +203,20 @@ pub fn uninstall() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Имя и подпись вне кодировки системы: «Удалить RustyCH» на английской Windows — то же самое.
+    #[test]
+    fn shortcut_with_any_letters() {
+        let dir = std::env::temp_dir().join(format!("rustych-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lnk = dir.join("Удалить 日本 ελ.lnk");
+        let target = std::env::current_exe().unwrap();
+        for _ in 0..2 { shortcut(&lnk, &target, "--x", "Подпись 日本").unwrap(); } // второй раз — поверх готового
+        let bytes = std::fs::read(&lnk).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let has = |s: &str| { let w: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect(); bytes.windows(w.len()).any(|b| b == w) };
+        assert!(has("--x") && has("Подпись 日本") && has(target.file_name().unwrap().to_str().unwrap()));
+    }
 
     #[test]
     fn start_decision() {
