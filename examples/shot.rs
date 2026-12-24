@@ -1,11 +1,11 @@
-//! Снимки окна с примерными данными, без моста и настроек: `cargo run --example shot -- <page 0-5, 6 — «О программе»> <light|dark> <out.png>`.
+//! Снимки окна с примерными данными, без моста и настроек: `cargo run --example shot -- <page 0-5, 6 — «О программе»> <light|dark|light10|dark10> <out.png> [stay]`; «10» — вид на Windows 10.
 slint::include_modules!();
 use slint::{ModelRc, SharedString, VecModel};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let page: i32 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let dark = a.get(2).map(|s| s == "dark").unwrap_or(false);
+    let (dark, win10) = a.get(2).map_or((false, false), |s| (s.starts_with("dark"), s.ends_with("10")));
     let out = a.get(3).cloned().unwrap_or_else(|| "shot.png".into());
     let b = slint::BackendSelector::new().renderer_name("femtovg".into());
     #[cfg(target_os = "macos")]
@@ -15,15 +15,16 @@ fn main() {
     });
     // как в ui.rs: на экране (`stay`) видны скругление и тень
     #[cfg(windows)]
-    let b = b.with_winit_window_attributes_hook(|a| {
+    let b = b.with_winit_window_attributes_hook(move |a| {
         use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-        a.with_decorations(false).with_corner_preference(CornerPreference::Round)
+        a.with_decorations(false).with_corner_preference(if win10 { CornerPreference::DoNotRound } else { CornerPreference::Round })
     });
     b.select().unwrap();
     let w = MainWindow::new().unwrap();
     let t = w.global::<Theme>();
     t.set_mac(cfg!(target_os = "macos"));
     t.set_dark(dark);
+    t.set_win10(win10);
     let app = w.global::<App>();
     app.set_page(page.min(5));
     app.set_about_open(page == 6);

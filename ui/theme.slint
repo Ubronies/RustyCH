@@ -72,6 +72,7 @@ export global Theme {
     // shape and rhythm (4 px grid)
     out property <length> radius: mac ? 10px : 8px; // cards
     out property <length> radius-control: mac ? 6px : 4px;
+    out property <length> corner: win10 ? 8px : 0px; // углы окна: Windows 11 и macOS скругляют сами
     out property <length> pad: mac ? 16px : 18px;
     out property <length> gap: 12px;
 

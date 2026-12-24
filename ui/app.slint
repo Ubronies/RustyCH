@@ -226,6 +226,7 @@ component CaptionButton inherits Rectangle {
     in property <bool> danger;
     callback clicked();
     width: 46px;
+    border-top-right-radius: danger ? Theme.corner : 0px; // «Закрыть» стоит в самом углу окна
     background: !area.has-hover ? transparent : danger ? Theme.close-hover.with-alpha(area.pressed ? 0.8 : 1) : area.pressed ? Theme.subtle-pressed : Theme.subtle;
     accessible-role: button;
     accessible-label: label;
@@ -1111,6 +1112,7 @@ component About inherits Rectangle {
     property <bool> open: App.about-open;
     changed open => { if open { fs.focus(); } } // reopened before it was gone
     background: #000000.with-alpha(0.5 * shown);
+    border-bottom-left-radius: Theme.corner; border-bottom-right-radius: Theme.corner;
     TouchArea { enabled: root.open; clicked => { App.about-open = false; } } // щелчок мимо карточки закрывает
     // Tab starts from the card, and after its last button comes back here instead of the page underneath
     fs := FocusScope { x: 0; width: 0px; init => { self.focus(); } }
@@ -1200,12 +1202,14 @@ export component MainWindow inherits Window {
     width: 900px;
     height: win-height + Theme.title-bar;
     no-frame: !Theme.mac;
-    background: Theme.mac ? Theme.backdrop : Theme.sidebar;
+    background: Theme.mac ? Theme.backdrop : Theme.win10 ? transparent : Theme.sidebar;
     default-font-family: Theme.font;
 
     property <color> status: App.level == 0 ? Theme.accent : App.level == 1 ? Theme.orange : App.level == 2 ? Theme.red : Theme.tertiary;
     property <color> mark: App.level == 3 ? Theme.orange : status;
 
+    // Windows 10 окна не скругляет: само окно прозрачное, а его фон — эта плашка. Всё, что доходит до угла, повторяет Theme.corner
+    if Theme.win10: Rectangle { border-radius: Theme.corner; background: Theme.sidebar; }
     if !Theme.mac: TitleBar { y: 0; tint: root.mark; dot: App.level != 0; minimize => { root.minimized = true; } close => { root.close(); } }
     forward-focus: keys;
     keys := FocusScope {
@@ -1220,7 +1224,7 @@ export component MainWindow inherits Window {
         // rail
         Rectangle {
           width: Theme.mac ? 210px : 196px;
-          background: Theme.sidebar;
+          background: Theme.mac ? Theme.sidebar : transparent; // на Windows меню лежит на фоне окна
           VerticalLayout {
             // Mac: сверху место под светофор, он лежит прямо на панели
             padding: Theme.mac ? 10px : 12px; padding-top: Theme.mac ? 40px : 8px; spacing: 2px;
@@ -1247,6 +1251,7 @@ export component MainWindow inherits Window {
           horizontal-stretch: 1;
           background: Theme.mac ? transparent : Theme.backdrop;
           border-top-left-radius: Theme.mac ? 0px : Theme.radius;
+          border-bottom-right-radius: Theme.corner;
           ScrollView {
             VerticalLayout {
                 padding: Theme.mac ? 24px : 26px; padding-top: Theme.mac ? 36px : 22px;
@@ -1271,7 +1276,7 @@ export component MainWindow inherits Window {
     property <bool> about: App.about-open;
     changed about => { if !about { keys.focus(); } }
     // Windows 10: у окна без системной рамки нет ни тени, ни края
-    if Theme.win10: Rectangle { border-width: 1px; border-color: Theme.strong-stroke; }
+    if Theme.win10: Rectangle { border-radius: Theme.corner; border-width: 1px; border-color: Theme.strong-stroke; }
     // Mac: полоса заголовка (28 pt) — за неё окно тянут, как за обычный заголовок
     if Theme.mac: TouchArea {
         y: 0; height: 28px;
