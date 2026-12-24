@@ -53,6 +53,9 @@ pub struct Settings {
     /// Файл агента Antigravity после нашей правки: размер и время.
     #[serde(default)]
     pub agy_stamp: Option<crate::apps::Stamp>,
+    /// То же для консольного `agy`.
+    #[serde(default)]
+    pub agy_cli_stamp: Option<crate::apps::Stamp>,
     /// ChatGPT и Codex через прокси: так же, адреса OpenAI в умном режиме.
     #[serde(default)]
     pub chatgpt: bool,

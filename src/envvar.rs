@@ -4,7 +4,7 @@ use crate::winsys::{reg_set, reg_str, wide};
 use windows_sys::Win32::System::Registry::*;
 
 const KEY: &str = "Environment";
-const VARS: [&str; 2] = ["HTTPS_PROXY", "HTTP_PROXY"];
+pub const VARS: [&str; 2] = ["HTTPS_PROXY", "HTTP_PROXY"];
 
 pub fn get(name: &str) -> Option<String> { reg_str(HKEY_CURRENT_USER, KEY, name) }
 

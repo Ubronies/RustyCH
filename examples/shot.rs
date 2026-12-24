@@ -13,6 +13,12 @@ fn main() {
         use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
         a.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
     });
+    // как в ui.rs: на экране (`stay`) видны скругление и тень
+    #[cfg(windows)]
+    let b = b.with_winit_window_attributes_hook(|a| {
+        use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+        a.with_decorations(false).with_corner_preference(CornerPreference::Round)
+    });
     b.select().unwrap();
     let w = MainWindow::new().unwrap();
     let t = w.global::<Theme>();

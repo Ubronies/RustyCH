@@ -17,7 +17,7 @@ export global Theme {
     out property <brush> backdrop: @linear-gradient(160deg, backdrop-top 0%, backdrop-bottom 60%);
     out property <color> card: mac ? (dark ? #2c2c2e : #ffffff) : dark ? #2b2c31 : #ffffff;
     out property <color> card-stroke: mac ? (dark ? #ffffff10 : #00000014) : dark ? #ffffff14 : #0000000f;
-    out property <color> sidebar: mac ? (dark ? #2a2a2c : #e8e8ea) : transparent; // боковая панель Mac: сплошная, как у «Настроек» без прозрачности
+    out property <color> sidebar: mac ? (dark ? #2a2a2c : #e8e8ea) : dark ? #17181c : #e1e8f2; // меню слева, а на Windows и шапка окна: одна поверхность
     out property <color> card-shadow: dark ? #00000040 : #1e3a6a14;
     out property <color> control: mac ? (dark ? #ffffff24 : #ffffff) : dark ? #ffffff0f : #ffffffb3; // buttons, combo boxes
     // каждый шаг заметнее прошлого: покой, наведение, нажатие. У кнопок Mac наведения нет
@@ -74,6 +74,10 @@ export global Theme {
     out property <length> radius-control: mac ? 6px : 4px;
     out property <length> pad: mac ? 16px : 18px;
     out property <length> gap: 12px;
+
+    // своя шапка окна на Windows; на Mac заголовок рисует система. Высота повторена в tray::fit_height
+    out property <length> title-bar: mac ? 0px : 34px;
+    out property <color> close-hover: #c42b1c; // крестик под мышью — как у окон Windows, в обеих темах
 
     // motion
     out property <duration> quick: still ? 0ms : 167ms; // Fluent's fast duration

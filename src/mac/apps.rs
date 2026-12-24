@@ -8,13 +8,13 @@ pub fn port(bridge: u16) -> u16 { bridge.saturating_add(2) }
 pub fn installed(_chatgpt: bool) -> bool { false }
 pub fn waiting(_chatgpt: bool) -> Option<String> { None }
 pub fn sync(_on: Apps, _bridge: u16) -> Result<(), String> { Ok(()) }
-pub fn sync_now(_on: Apps, _bridge: u16) -> Result<(), String> { Ok(()) }
+pub fn sync_now(_on: Apps, _agy: bool, _bridge: u16) -> Result<(), String> { Ok(()) }
 pub fn undo_pac() -> Result<(), String> { Ok(()) }
 
 /// Обход отказа Antigravity — тоже только Windows.
 pub type Stamp = (u64, u64);
 pub fn agent_installed() -> bool { false }
-pub fn agent_waiting() -> bool { false }
+pub fn agent_waiting() -> Option<String> { None }
 pub fn agent_error() -> Option<String> { None }
 pub fn agent_due(_on: bool) -> bool { false }
 pub fn agent_sync(_on: bool) -> Result<(), String> { Ok(()) }

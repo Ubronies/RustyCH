@@ -161,7 +161,8 @@ pub fn uninstall() {
         // любая политика на 127.0.0.1: и на старый порт RustyCH (сменили порт после уборки Clod Helper) — после удаления этот мост мёртв
         || matches!(crate::guard::policy(), crate::guard::Policy::Local(_));
     let note = if guard_on { "\n\nПравила брандмауэра и прокси Claude Desktop от RustyCH тоже будут сняты — Windows попросит права администратора." } else { "" };
-    if message(&format!("Удалить RustyCH?{note}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    let close = if crate::config::load().apps().any() { "\n\nОткрытые Gemini, Antigravity и ChatGPT закроются: RustyCH уберёт из них свой прокси." } else { "" };
+    if message(&format!("Удалить RustyCH?{note}{close}"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     // защиту — первой: отказали в правах — не удаляем ничего, иначе политика Desktop вела бы в мёртвый мост
     if guard_on && let Err(e) = crate::guard::apply(false, None, port) {
         message(&format!("RustyCH не удалён: защита не снята ({e}).\n\nБез моста Claude остался бы с ней без сети. Запустите удаление ещё раз и согласитесь на права администратора."), MB_OK | MB_ICONWARNING);
@@ -174,10 +175,9 @@ pub fn uninstall() {
     crate::link::stop();
     if crate::envvar::ours(port) { let _ = crate::envvar::set(false, port); }
     // прокси моста в профилях Gemini, Antigravity, ChatGPT и PAC v0.5.0 в Windows: без моста они остались бы без сети.
-    // Открытый Gemini закрываем сами, остальных просим закрыть
+    // Открытые закрываем сами; кого не вышло — просим закрыть
     let _ = crate::apps::undo_pac();
-    let _ = crate::apps::sync_now(Default::default(), port);
-    let _ = crate::apps::agent_sync(false);
+    let _ = crate::apps::sync_now(Default::default(), false, port);
     while let Some(names) = match (crate::apps::waiting(false), crate::apps::waiting(true)) { (Some(a), Some(b)) => Some(format!("{a} и {b}")), (a, b) => a.or(b) }
         && message(&format!("Закройте полностью, вместе со значком в трее: {names}. Потом нажмите ОК — RustyCH уберёт оттуда свой прокси.\n\nИначе {names} останется без сети."), MB_OKCANCEL | MB_ICONWARNING) == IDOK
     {

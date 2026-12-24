@@ -2,8 +2,7 @@
 //! он не читает, а ключ `--proxy-server` ярлыку «Пуска» не добавить, зато настройку `proxy` берёт из профиля
 //! программы. Пишем туда вход моста `127.0.0.1:<порт+2>` — вся программа идёт через прокси, браузеры и
 //! Windows не трогаем. Открытая программа перезапишет профиль при выходе, поэтому пишем, только когда она
-//! закрыта. Gemini по действию человека закрываем сами и открываем снова (`sync_now`): чаты у него на сервере.
-//! ChatGPT и Antigravity ждём (`waiting`): в них может работать агент или лежать несохранённый файл.
+//! закрыта: по действию человека закрываем её сами (`sync_now`), Gemini и Antigravity потом открываем снова.
 //! Агенты (GeminiConnector, language_server, codex.exe) берут прокси из HTTPS_PROXY — их адреса умный режим
 //! моста тоже ведёт через прокси (`bridge::GOOGLE`, `bridge::OPENAI`).
 use crate::config::Apps;
@@ -33,18 +32,21 @@ struct App {
     profile: fn() -> PathBuf,
     /// у каждого встроенного браузера свои настройки, а в «Local State» — у служебных запросов движка
     files: &'static [&'static str],
+    /// чем открыть снова; None — пакет из Microsoft Store, просто файлом его не запустить
+    open: Option<fn() -> PathBuf>,
 }
 
 /// Проверено 23.12.2026 на Antigravity и ChatGPT 26.1218 прокси-пустышкой: с этими файлами (и `NODE`) прямых
 /// соединений у ChatGPT не остаётся, без любого из них — остаются. Папка Antigravity IDE — по образцу VS Code, на деле не проверена.
 const APPS: [App; 4] = [
-    App { name: "Gemini", chatgpt: false, exe: "Gemini.exe", home: || local().join(r"Google\Gemini"), profile: || roaming().join("gemini"), files: &["Preferences"] },
+    App { name: "Gemini", chatgpt: false, exe: "Gemini.exe", home: || local().join(r"Google\Gemini"), profile: || roaming().join("gemini"), files: &["Preferences"], open: Some(|| local().join(r"Google\Gemini\Gemini.exe")) },
     App { name: "Antigravity", chatgpt: false, exe: "Antigravity.exe", home: || roaming().join("Antigravity"), profile: || roaming().join("Antigravity"),
-        files: &["Preferences", r"Partitions\hub-browser-anonymous\Preferences"] },
-    App { name: "Antigravity IDE", chatgpt: false, exe: "Antigravity IDE.exe", home: || roaming().join("Antigravity IDE"), profile: || roaming().join("Antigravity IDE"), files: &["Preferences"] },
+        files: &["Preferences", r"Partitions\hub-browser-anonymous\Preferences"], open: Some(|| local().join(r"Programs\antigravity\Antigravity.exe")) },
+    App { name: "Antigravity IDE", chatgpt: false, exe: "Antigravity IDE.exe", home: || roaming().join("Antigravity IDE"), profile: || roaming().join("Antigravity IDE"), files: &["Preferences"],
+        open: Some(|| local().join(r"Programs\Antigravity IDE\Antigravity IDE.exe")) },
     // пакет из Microsoft Store: с 07.2026 ChatGPT и Codex — одно приложение
     App { name: "ChatGPT", chatgpt: true, exe: "ChatGPT.exe", home: || local().join(r"Packages\OpenAI.Codex_2p2nqsd0c76g0"), profile: || roaming().join(r"Codex\web\Codex"),
-        files: &[r"Default\Preferences", "Local State", r"Default\Partitions\codex-browser-app\Preferences"] },
+        files: &[r"Default\Preferences", "Local State", r"Default\Partitions\codex-browser-app\Preferences"], open: None },
 ];
 
 /// Стоит ли хоть одна программа выключателя «ChatGPT» (`true`) или «Gemini».
@@ -73,13 +75,14 @@ fn with_proxy(name: &str, text: Option<&str>, bridge: Option<u16>) -> Result<Opt
     serde_json::to_string(&v).map(Some).map_err(|e| e.to_string())
 }
 
-/// Запущена ли программа; `kill` — заодно завершить все её процессы.
+/// Запущена ли программа — по имени или по полному пути; `kill` — заодно завершить все её процессы.
 fn running(exe: &str, kill: bool) -> bool {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let what = if exe.contains('\\') { ProcessRefreshKind::new().with_exe(UpdateKind::Always) } else { ProcessRefreshKind::new() };
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
     let mut any = false;
-    for p in sys.processes().values().filter(|p| p.name().eq_ignore_ascii_case(exe)) {
+    for p in sys.processes().values().filter(|p| p.name().eq_ignore_ascii_case(exe) || p.exe().is_some_and(|x| x.as_os_str().eq_ignore_ascii_case(exe))) {
         any = true;
         if kill { p.kill(); }
     }
@@ -161,33 +164,60 @@ pub fn sync(on: Apps, bridge: u16) -> Result<(), String> {
     if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
 }
 
-/// Для действий человека (галочка «Gemini», порт, удаление): открытый Gemini закрываем сами — жёстко, иначе на
-/// выходе он перепишет профиль без нашей настройки, — меняем профиль и открываем Gemini снова.
-/// Не закрылся за 5 с — остаётся `waiting`, окно допишет, когда закроют.
-pub fn sync_now(on: Apps, bridge: u16) -> Result<(), String> {
-    const GEMINI: usize = 0; // место в `APPS`
-    // по одному: иначе «выключить», пока «включить» ждёт закрытия Gemini, ничего не сделает, а «включить» допишет прокси
+/// Подождать до 5 с, пока программы закроются.
+fn patience(closed: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !closed() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(250)); }
+}
+
+/// Открыть снова то, что закрыли. Адрес моста берём из реестра: RustyCH мог запуститься раньше, чем его прописали,
+/// и передал бы программе своё старое окружение — её агент пошёл бы к Google с настоящего IP.
+fn reopen(a: &App) {
+    let Some(exe) = a.open else { return };
+    let mut c = std::process::Command::new(exe());
+    for k in crate::envvar::VARS {
+        if let Some(v) = crate::envvar::get(k) { c.env(k, v); }
+        // при удалении RustyCH моста уже нет, а в нашем окружении его адрес ещё остался
+        else if std::env::var(k).is_ok_and(|v| v.starts_with("http://127.0.0.1:")) { c.env_remove(k); }
+    }
+    let _ = c.spawn();
+}
+
+/// Для действий человека (ползунки, порт, удаление): всё, что мешает, закрываем сами — жёстко, иначе на выходе
+/// программа перепишет профиль без нашей настройки, — меняем и открываем снова (ChatGPT человек откроет сам).
+/// Не закрылось за 5 с (запущено от администратора) — остаётся `waiting`, окно допишет, когда закроют.
+pub fn sync_now(on: Apps, agy: bool, bridge: u16) -> Result<(), String> {
+    // по одному: иначе «выключить», пока «включить» ждёт закрытия, ничего не сделает, а «включить» допишет прокси
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let first = sync(on, bridge);
-    if !waits().contains(&GEMINI) { return first; }
-    let exe = APPS[GEMINI].exe;
-    running(exe, true);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while running(exe, false) && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(250)); }
-    let last = sync(on, bridge);
-    if !waits().contains(&GEMINI) {
-        // тот же файл, что у ярлыка в «Пуске»
-        let _ = std::process::Command::new((APPS[GEMINI].home)().join(exe)).spawn();
+    let mut last = sync(on, bridge);
+    let open = waits().clone();
+    if !open.is_empty() {
+        for &i in &open { running(APPS[i].exe, true); }
+        patience(|| !open.iter().any(|&i| running(APPS[i].exe, false)));
+        last = sync(on, bridge);
     }
-    last
+    let agent = agent_sync(agy);
+    for i in open { if !waits().contains(&i) { reopen(&APPS[i]); } }
+    last.and(agent)
 }
 
 // --- Отказ Antigravity по региону. По желанию человека и с предупреждением: файл чужой, Google может забанить.
 // Прокси тут не помогает: аккаунт и адрес в разрешённой стране, а сервер всё равно присылает отказ (23.12.2026).
 
-/// Агент Antigravity, проверено на 2.42.0. Antigravity IDE не трогаем: проверить не на чем.
-fn agent() -> PathBuf { local().join(r"Programs\antigravity\resources\bin\language_server.exe") }
+/// Кто сам ходит к Google за правом на вход. Проверено: Antigravity 2.42.0 и 2.43.1, `agy` 1.6.4. Antigravity IDE — только прокси.
+struct Agent {
+    name: &'static str,
+    /// от %LOCALAPPDATA%
+    file: &'static str,
+    /// чьё окно держит этот файл (место в `APPS`)
+    app: Option<usize>,
+}
+const AGENTS: [Agent; 2] = [
+    Agent { name: "Antigravity", file: r"Programs\antigravity\resources\bin\language_server.exe", app: Some(1) },
+    Agent { name: "agy", file: r"agy\bin\agy.exe", app: None },
+];
+fn agent(i: usize) -> PathBuf { local().join(AGENTS[i].file) }
 
 /// Имя поля с отказом в ответе Google. Меняем в нём букву — агент поля не узнаёт и входит дальше. Длина та же:
 /// файл не сдвигается, а обратная замена возвращает его байт в байт, вместе с подписью Google.
@@ -230,43 +260,72 @@ fn rewrite(path: &Path, hide: bool) -> Result<Stamp, String> {
     stamp(path).ok_or_else(|| "Файл Antigravity пропал".into())
 }
 
-/// Чем кончилась последняя попытка: ждём закрытия или не вышло (для какого файла и положения — чтобы не повторять).
-struct Agent { wait: bool, bad: Option<(bool, Stamp, String)> }
-static AGENT: Mutex<Agent> = Mutex::new(Agent { wait: false, bad: None });
-fn agent_state() -> std::sync::MutexGuard<'static, Agent> { AGENT.lock().unwrap_or_else(|e| e.into_inner()) }
+/// Чем кончилась последняя попытка: не закрылся или не вышло. И то и другое — для этого файла: обновился — пробуем заново.
+struct Tried { wait: Option<Stamp>, bad: Option<(bool, Stamp, String)> }
+static TRIED: Mutex<[Tried; 2]> = Mutex::new([const { Tried { wait: None, bad: None } }; 2]);
+fn tried() -> std::sync::MutexGuard<'static, [Tried; 2]> { TRIED.lock().unwrap_or_else(|e| e.into_inner()) }
 
-pub fn agent_installed() -> bool { agent().is_file() }
-pub fn agent_waiting() -> bool { agent_state().wait }
-pub fn agent_error() -> Option<String> { agent_state().bad.as_ref().map(|b| b.2.clone()) }
+pub fn agent_installed() -> bool { (0..AGENTS.len()).any(|i| agent(i).is_file()) }
+/// Кого не вышло закрыть: «Antigravity и agy».
+pub fn agent_waiting() -> Option<String> {
+    let v: Vec<&str> = AGENTS.iter().zip(tried().iter()).filter(|(_, t)| t.wait.is_some()).map(|(a, _)| a.name).collect();
+    (!v.is_empty()).then(|| v.join(" и "))
+}
+pub fn agent_error() -> Option<String> { tried().iter().find_map(|t| t.bad.as_ref().map(|b| b.2.clone())) }
+
+/// Отметка файла после нашей правки — у каждого своя.
+fn saved(s: &mut crate::config::Settings, i: usize) -> &mut Option<Stamp> { if i == 0 { &mut s.agy_stamp } else { &mut s.agy_cli_stamp } }
 
 /// `ours` — отметка файла после нашей правки: совпала — он изменён нами.
 fn due(on: bool, now: Option<Stamp>, ours: Option<Stamp>) -> bool { now.is_some() && on != (now == ours) }
 
-/// Надо ли менять файл агента. Дёшево: только размер и время.
-pub fn agent_due(on: bool) -> bool {
-    let now = stamp(&agent());
-    due(on, now, crate::config::load().agy_stamp) && !agent_state().bad.as_ref().is_some_and(|b| b.0 == on && Some(b.1) == now)
+fn agent_due_at(i: usize, on: bool, s: &mut crate::config::Settings) -> bool {
+    let now = stamp(&agent(i));
+    due(on, now, *saved(s, i)) && !tried()[i].bad.as_ref().is_some_and(|b| b.0 == on && Some(b.1) == now)
 }
 
-/// Довести файл агента до выключателя. Долго (250 МБ) — звать фоном. Открытый Antigravity ждём, как и с прокси.
+/// Надо ли менять чей-то файл. Дёшево: только размер и время.
+pub fn agent_due(on: bool) -> bool {
+    let mut s = crate::config::load();
+    (0..AGENTS.len()).any(|i| agent_due_at(i, on, &mut s))
+}
+
+/// Запущенный exe Windows не даёт открыть на запись.
+fn busy(path: &Path) -> bool { std::fs::OpenOptions::new().write(true).open(path).is_err_and(|e| e.raw_os_error() == Some(32)) }
+
+/// Довести файлы до выключателя. Долго (сотни МБ) — звать фоном. Занятый файл освобождаем сами: пока он не изменён,
+/// Antigravity всё равно не пускает, терять там нечего.
 pub fn agent_sync(on: bool) -> Result<(), String> {
     static ONE: Mutex<()> = Mutex::new(());
     // уже работает — окно позовёт снова через 3 с
     let Ok(_one) = ONE.try_lock() else { return Ok(()) };
-    if !agent_due(on) { agent_state().wait = false; return Ok(()); }
-    let open = running("Antigravity.exe", false) || running("language_server.exe", false);
-    *agent_state() = Agent { wait: open, bad: None };
-    if open { return Ok(()); }
-    let path = agent();
-    match rewrite(&path, on) {
-        Ok(s) => crate::config::update(|c| c.agy_stamp = on.then_some(s)),
-        Err(e) => {
-            if let Some(s) = stamp(&path) { agent_state().bad = Some((on, s, e.clone())); }
-            return Err(e);
+    let bad: Vec<String> = (0..AGENTS.len()).filter_map(|i| agent_one(i, on).err()).collect();
+    if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+}
+
+fn agent_one(i: usize, on: bool) -> Result<(), String> {
+    let (path, name) = (agent(i), AGENTS[i].name);
+    if !agent_due_at(i, on, &mut crate::config::load()) { tried()[i].wait = None; return Ok(()); }
+    let (mut closed, mut done) = (None, Ok(()));
+    // второй заход — если программа запустилась, пока мы меняли файл (сразу после её обновления)
+    for _ in 0..2 {
+        // уже закрывали, и не вышло (запущен от администратора) — только ждём
+        if busy(&path) && (tried()[i].wait.is_none() || tried()[i].wait != stamp(&path)) {
+            closed = AGENTS[i].app.map(|a| &APPS[a]).filter(|a| running(a.exe, true)).or(closed);
+            running(&path.to_string_lossy(), true);
+            patience(|| !busy(&path));
         }
+        let wait = if busy(&path) { stamp(&path) } else { None };
+        tried()[i] = Tried { wait, bad: None };
+        done = if wait.is_some() { Ok(()) } else { rewrite(&path, on).map(|s| {
+            crate::config::update(|c| *saved(c, i) = on.then_some(s));
+            crate::journal::add(crate::journal::Level::Info, if on { format!("Файл {name} изменён: отказ по региону он больше не замечает") } else { format!("Файл {name} снова как был") });
+        }) };
+        if done.is_ok() || !busy(&path) { break; }
     }
-    crate::journal::add(crate::journal::Level::Info, if on { "Файл Antigravity изменён: отказ по региону он больше не замечает" } else { "Файл Antigravity снова как был" });
-    Ok(())
+    if let (Err(e), Some(s)) = (&done, stamp(&path)) { tried()[i].bad = Some((on, s, format!("{name}: {e}"))); }
+    if let Some(a) = closed { reopen(a); }
+    done.map_err(|e| format!("{name}: {e}"))
 }
 
 // --- Уборка за v0.5.0: тот ставил PAC моста в настройки прокси Windows. shortcut: убрать вместе с
@@ -396,7 +455,7 @@ mod tests {
     /// Номера и имена, на которые опирается остальной код.
     #[test]
     fn table() {
-        assert_eq!(APPS[0].name, "Gemini"); // его одного закрывает `sync_now`
+        assert!(AGENTS.iter().all(|a| a.app.is_none_or(|i| APPS[i].name == a.name)));
         assert_eq!(APPS.iter().filter(|a| a.chatgpt).map(|a| a.name).collect::<Vec<_>>(), ["ChatGPT"]);
         assert!(APPS.iter().all(|a| a.exe.trim_end_matches(".exe") == a.name && !a.files.is_empty()));
     }
@@ -450,6 +509,21 @@ mod tests {
             rewrite(&p, false).unwrap();
             assert!(std::fs::read(&p).unwrap() == was);
         }
+    }
+
+    /// Запущенный файл занят; закрываем его по полному пути, и он освобождается.
+    #[test]
+    fn busy_exe() {
+        let f = std::env::temp_dir().join(format!("rustych-busy-{}.exe", std::process::id()));
+        std::fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE"), &f).unwrap();
+        assert!(!busy(&f) && !busy(Path::new("Z:\\нет такого")));
+        let mut p = std::process::Command::new(&f).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(busy(&f));
+        assert!(running(&f.to_string_lossy(), true));
+        patience(|| !busy(&f));
+        assert!(!busy(&f));
+        let _ = p.wait();
+        std::fs::remove_file(&f).unwrap();
     }
 
     #[test]

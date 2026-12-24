@@ -88,6 +88,7 @@ export global App {
     in property <bool> agy-here;
     in property <bool> agy-on;
     in property <string> agy-note;
+    in property <bool> agy-warn;
     in property <bool> chatgpt-on;
     in property <string> chatgpt-note;
     in property <bool> chatgpt-warn;
@@ -212,9 +213,41 @@ component NavItem inherits Rectangle {
 component Mark inherits Rectangle {
     in property <color> tint;
     in property <bool> dot;
-    width: 32px; height: 32px;
+    in property <length> size: 32px;
+    property <length> d: size > 24px ? 12px : 9px;
+    width: size; height: size;
     Image { source: @image-url("assets/logo.png"); width: 100%; height: 100%; }
-    if root.dot: Rectangle { x: 21px; y: 21px; width: 12px; height: 12px; border-radius: 6px; background: root.tint; border-width: 2px; border-color: Theme.backdrop; }
+    if root.dot: Rectangle { x: root.size - root.d + 1px; y: self.x; width: root.d; height: root.d; border-radius: root.d / 2; background: root.tint; border-width: root.size > 24px ? 2px : 1.5px; border-color: Theme.sidebar; }
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> danger;
+    callback clicked();
+    width: 46px;
+    background: !area.has-hover ? transparent : danger ? Theme.close-hover.with-alpha(area.pressed ? 0.8 : 1) : area.pressed ? Theme.subtle-pressed : Theme.subtle;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Icon { glyph: root.glyph; font-size: 10px; color: root.danger && area.has-hover ? white : Theme.text; }
+    area := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Своя шапка окна на Windows, как в RustShoter. Тащит окно сама система.
+component TitleBar inherits Rectangle {
+    in property <color> tint;
+    in property <bool> dot;
+    callback minimize();
+    callback close();
+    height: Theme.title-bar;
+    WindowMoveArea {
+        x: 0; width: root.width - 92px;
+        Mark { x: 12px; size: 20px; tint: root.tint; dot: root.dot; }
+        Text { x: 41px; text: "RustyCH"; color: Theme.text; font-family: Theme.font; font-size: Theme.caption; vertical-alignment: center; }
+    }
+    CaptionButton { x: root.width - 92px; glyph: "\u{E921}"; label: "Свернуть"; clicked => { root.minimize(); } }
+    CaptionButton { x: root.width - 46px; glyph: "\u{E8BB}"; label: "Закрыть"; danger: true; clicked => { root.close(); } }
 }
 
 // Glance status: green works, orange needs a look, red broken, grey not known yet.
@@ -811,8 +844,8 @@ component Protection inherits VerticalLayout {
                 glyph: "\u{E785}";
                 title: "Обходить отказ Antigravity по региону";
                 sub: App.agy-note;
-                sub-color: Theme.red;
-                dot: App.agy-on ? 1 : -1;
+                sub-color: App.agy-warn ? Theme.orange : App.agy-on ? Theme.secondary : Theme.red;
+                dot: App.agy-on ? (App.agy-warn ? 1 : 0) : -1;
                 VerticalLayout { alignment: center; Toggle { label: "Обходить отказ Antigravity по региону. " + App.agy-note; on: App.agy-on; enabled: App.gemini-on; controlled: true; toggled(v) => { App.agy(v); } } }
             }
             Rectangle { height: 1px; background: Theme.separator; }
@@ -1165,14 +1198,18 @@ export component MainWindow inherits Window {
     // one fixed size: every page is laid out for it. Lower only on a small screen (pages scroll), see tray::fit_height
     in property <length> win-height: 800px;
     width: 900px;
-    height: win-height;
-    background: Theme.backdrop;
+    height: win-height + Theme.title-bar;
+    no-frame: !Theme.mac;
+    background: Theme.mac ? Theme.backdrop : Theme.sidebar;
     default-font-family: Theme.font;
 
     property <color> status: App.level == 0 ? Theme.accent : App.level == 1 ? Theme.orange : App.level == 2 ? Theme.red : Theme.tertiary;
+    property <color> mark: App.level == 3 ? Theme.orange : status;
 
+    if !Theme.mac: TitleBar { y: 0; tint: root.mark; dot: App.level != 0; minimize => { root.minimized = true; } close => { root.close(); } }
     forward-focus: keys;
     keys := FocusScope {
+      y: Theme.title-bar; height: root.win-height;
       focus-on-click: false; focus-on-tab-navigation: false;
       key-pressed(e) => {
         if e.text == Key.Escape && App.about-open { App.about-open = false; return accept; }
@@ -1186,10 +1223,11 @@ export component MainWindow inherits Window {
           background: Theme.sidebar;
           VerticalLayout {
             // Mac: сверху место под светофор, он лежит прямо на панели
-            padding: Theme.mac ? 10px : 12px; padding-top: Theme.mac ? 40px : 16px; spacing: 2px;
-            HorizontalLayout {
-                padding-left: 6px; padding-bottom: Theme.mac ? 12px : 14px; spacing: 10px;
-                Mark { tint: App.level == 3 ? Theme.orange : status; dot: App.level != 0; }
+            padding: Theme.mac ? 10px : 12px; padding-top: Theme.mac ? 40px : 8px; spacing: 2px;
+            // на Windows значок и имя — в шапке окна
+            if Theme.mac: HorizontalLayout {
+                padding-left: 6px; padding-bottom: 12px; spacing: 10px;
+                Mark { tint: root.mark; dot: App.level != 0; }
                 VerticalLayout { alignment: center; spacing: 0px;
                     Heading { text: "RustyCH"; font-size: Theme.display; }
                     Caption { text: "Claude на одном IP"; } }
@@ -1204,9 +1242,12 @@ export component MainWindow inherits Window {
             NavItem { glyph: "\u{E713}"; text: "Настройки"; tile: #8e8e93; active: App.page == 5; dot: App.problem >= 2; dot-color: Theme.red; clicked => { App.go(5); } }
           }
         }
-        Rectangle { width: 1px; background: Theme.separator; }
-        ScrollView {
-            horizontal-stretch: 1;
+        if Theme.mac: Rectangle { width: 1px; background: Theme.separator; }
+        Rectangle {
+          horizontal-stretch: 1;
+          background: Theme.mac ? transparent : Theme.backdrop;
+          border-top-left-radius: Theme.mac ? 0px : Theme.radius;
+          ScrollView {
             VerticalLayout {
                 padding: Theme.mac ? 24px : 26px; padding-top: Theme.mac ? 36px : 22px;
                 if App.page == 0: Overview {}
@@ -1216,9 +1257,10 @@ export component MainWindow inherits Window {
                 if App.page == 4: Journal {}
                 if App.page == 5: Settings {}
             }
+          }
         }
       }
-      if App.about-open || about-shown > 0.01: About { width: root.width; height: root.height; shown: about-shown; }
+      if App.about-open || about-shown > 0.01: About { shown: about-shown; }
     }
     property <float> about-shown: App.about-open ? 1 : 0;
     animate about-shown { duration: Theme.normal; easing: spring; }
@@ -1228,6 +1270,8 @@ export component MainWindow inherits Window {
     init => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     property <bool> about: App.about-open;
     changed about => { if !about { keys.focus(); } }
+    // Windows 10: у окна без системной рамки нет ни тени, ни края
+    if Theme.win10: Rectangle { border-width: 1px; border-color: Theme.strong-stroke; }
     // Mac: полоса заголовка (28 pt) — за неё окно тянут, как за обычный заголовок
     if Theme.mac: TouchArea {
         y: 0; height: 28px;

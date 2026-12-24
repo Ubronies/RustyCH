@@ -182,7 +182,8 @@ fn open() {
     #[cfg(target_os = "macos")]
     tray::in_dock(true);
     let _ = w.show();
-    w.window().set_minimized(false);
+    // свёрнутое — развернуть, закрытое другими — вперёд. Через winit: у Slint окно разворачивалось, но активным не становилось
+    slint::winit_030::WinitWindowAccessor::with_winit_window(w.window(), |x| { x.set_minimized(false); x.focus_window(); });
     #[cfg(target_os = "macos")]
     tray::activate();
 }
@@ -192,6 +193,12 @@ fn backend(renderer: &str) -> slint::BackendSelector {
         let a = a.with_theme(title_theme());
         #[cfg(target_os = "macos")]
         let a = tray::unified_titlebar(a);
+        // шапка своя (TitleBar в app.slint); тень и скругление на Windows 11 даёт система
+        #[cfg(windows)]
+        let a = {
+            use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            a.with_decorations(false).with_corner_preference(CornerPreference::Round)
+        };
         #[cfg(windows)]
         let a = match tray::fit_position(900.0, HEIGHT) {
             Some((x, y)) => a.with_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, y)),
@@ -233,20 +240,13 @@ fn apply_theme(w: &MainWindow) {
     w.window().with_winit_window(|x| x.set_theme(title_theme()));
 }
 
-/// Прокси в профилях программ по действию человека, фоном. `gemini` — открытый Gemini закрыть и открыть снова (до 5 с).
-fn apps_now(gemini: bool) {
-    std::thread::spawn(move || {
+/// Профили и файлы программ — под ползунки, по действию человека. Фоном: мешающие программы закрываются до 5 с.
+fn apps_now() {
+    std::thread::spawn(|| {
         let s = config::load();
-        let sync = if gemini { crate::apps::sync_now } else { crate::apps::sync };
-        if let Err(e) = sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
-        agent_now(&s);
+        if let Err(e) = crate::apps::sync_now(s.apps(), s.agy(), s.port) { journal::add(Level::Bad, e); }
         later(|| if let Some(w) = win() { fill(&w) });
     });
-}
-
-/// Файл агента Antigravity — под выключатель. Зовут только фоном.
-fn agent_now(s: &config::Settings) {
-    if let Err(e) = crate::apps::agent_sync(s.agy()) { journal::add(Level::Bad, e); }
 }
 
 fn start_bridge() {
@@ -443,13 +443,16 @@ fn tick() {
     if n % 5 == 1 { refresh_traffic(s.port); }
     // раз в 3 с: ждать закрытия ChatGPT можно часами, а каждая проверка перебирает процессы
     if n.is_multiple_of(3) && (crate::apps::waiting(false).is_some() || crate::apps::waiting(true).is_some()) && let Err(e) = crate::apps::sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
-    // Antigravity закрыли или он обновился и вернул свой файл
+    // Antigravity или agy обновились и вернули свой файл
     if n.is_multiple_of(3) && crate::apps::agent_due(s.agy()) {
         std::thread::spawn(|| {
-            let (s, was) = (config::load(), crate::apps::agent_waiting());
-            agent_now(&s);
-            // обновился и сразу открылся: без слов человек увидит только вернувшийся отказ
-            if s.agy() && !was && crate::apps::agent_waiting() { later(|| tray::toast("Закройте Antigravity", "Он обновился. Как закроется — снова уберу отказ по региону")); }
+            let on = config::load().agy();
+            match crate::apps::agent_sync(on) {
+                Err(e) => journal::add(Level::Bad, e),
+                // окно закрылось и открылось само — сказать почему
+                Ok(()) if on && !crate::apps::agent_due(on) => later(|| tray::toast("Antigravity обновился", "Отказ по региону снова убран")),
+                Ok(()) => {}
+            }
         });
     }
     let g = GUARD.with(|g| g.borrow().clone());
@@ -560,7 +563,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     let gport = crate::apps::port(s.port);
     let listening = sn.as_ref().is_some_and(|x| x.gemini_port == gport);
     let old_bridge = sn.as_ref().is_some_and(|x| x.version != VERSION);
-    let close = |names: &str, on| format!("Закройте полностью, вместе со значком в трее: {names}. Как только закроется — {} прокси.", if on { "пропишу" } else { "уберу" });
+    let close = |names: &str, on| format!("Не вышло закрыть: {names}. Закройте сами, вместе со значком в трее, — и я {} прокси.", if on { "пропишу" } else { "уберу" });
     let deaf = || if old_bridge { "Мост старой версии — обновите его в «Настройках».".to_string() } else { format!("Мост не слушает :{gport} — порт занят? Подробности в журнале.") };
     let waiting = crate::apps::waiting(false);
     a.set_gemini_on(s.gemini);
@@ -568,7 +571,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_gemini_note(if let Some(names) = waiting {
         close(&names, s.gemini)
     } else if !s.gemini {
-        "Прокси прописывается в самих программах: браузеры и Windows не трогаем.".to_string()
+        "Прокси пишется в сами программы: открытые Gemini и Antigravity закрою и открою снова.".to_string()
     } else if !crate::apps::installed(false) {
         format!("Программы Gemini и Antigravity не найдены. Gemini CLI идёт через :{} (HTTPS_PROXY), если включён «Claude Code через мост».", s.port)
     } else if !listening {
@@ -580,13 +583,18 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     }.into());
     a.set_agy_here(crate::apps::agent_installed());
     a.set_agy_on(s.agy());
-    a.set_agy_note(match (crate::apps::agent_waiting(), crate::apps::agent_error()) {
-        _ if !s.gemini => "Не рекомендуется. Сначала включите прокси строкой выше.".to_string(),
-        (true, _) if s.agy_unlock => "Закройте Antigravity полностью, тогда изменю его файл. Не рекомендуется.".to_string(),
-        (true, _) => "Закройте Antigravity полностью — верну его файл как был.".to_string(),
-        (_, Some(e)) if s.agy_unlock => e,
-        _ if s.agy_unlock => "Включено, но не рекомендуется: Google может заблокировать аккаунт.".to_string(),
-        _ => "Не рекомендуется: меняет файл Antigravity, Google может заблокировать аккаунт.".to_string(),
+    let (stuck, error) = (crate::apps::agent_waiting(), crate::apps::agent_error().filter(|_| s.agy()));
+    a.set_agy_warn(stuck.is_some() || error.is_some());
+    a.set_agy_note(if let Some(names) = stuck {
+        format!("Не вышло закрыть: {names}. Закройте сами, и я {} файл.", if s.agy() { "изменю" } else { "верну" })
+    } else if let Some(e) = error {
+        e
+    } else if s.agy() {
+        "Включено: Antigravity и консольный agy отказа не замечают.".to_string()
+    } else if !s.gemini {
+        "Не рекомендуется. Сначала включите прокси строкой выше.".to_string()
+    } else {
+        "Не рекомендуется: меняет файл Antigravity, Google может заблокировать аккаунт.".to_string()
     }.into());
     let waiting = crate::apps::waiting(true);
     a.set_chatgpt_on(s.chatgpt);
@@ -595,7 +603,7 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
     a.set_chatgpt_note(if let Some(names) = waiting {
         close(&names, s.chatgpt)
     } else if !s.chatgpt {
-        "Прокси прописывается в самой программе ChatGPT: браузеры не трогаем.".to_string()
+        "Прокси пишется в саму программу: открытый ChatGPT закрою, потом откройте его сами.".to_string()
     } else if !listening || old_bridge {
         deaf()
     } else if !env_on {
@@ -1078,16 +1086,16 @@ fn wire(w: &MainWindow) {
     a.on_gemini(|on| {
         config::update(|s| s.gemini = on);
         link::send(Cmd::Reload);
-        apps_now(true);
+        apps_now();
     });
     a.on_agy(|on| {
         config::update(|s| s.agy_unlock = on);
-        apps_now(false);
+        apps_now();
     });
     a.on_chatgpt(|on| {
         config::update(|s| s.chatgpt = on);
         link::send(Cmd::Reload);
-        apps_now(false);
+        apps_now();
     });
     a.on_scan_tools(scan_tools);
     a.on_wipe(|| {
@@ -1223,7 +1231,7 @@ fn wire(w: &MainWindow) {
                     link::send(Cmd::Reload);
                     if env_was { let _ = envvar::set(true, p); }
                     refresh_env(p);
-                    if config::load().apps().any() { apps_now(true); }
+                    if config::load().apps().any() { apps_now(); }
                     journal::add(Level::Info, format!("Мост переехал на порты {p} и {}", crate::guard::desktop_port(p)));
                     // политика Desktop смотрит на старый порт — защита покажет «обновить»
                     refresh_guard();
