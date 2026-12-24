@@ -71,7 +71,7 @@ fn main() {
     app.set_proxies(ModelRc::new(VecModel::from(vec![row("Основной", "HTTP · 203.0.113.23:3128", true), row("Резерв 1", "SOCKS5 · 203.0.113.23:1080", false)])));
     let ev = |time: &str, text: &str, level| EventRow { time: time.into(), text: text.into(), level };
     app.set_events(ModelRc::new(VecModel::from(vec![
-        ev("23.12 11:24:18", "Прокси проверены: 2 из 2 отвечают", 0), ev("23.12 11:02:13", "Мост обновлён: 0.6.0 → 0.7.0", 1), ev("23.12 09:12:05", "Claude Code направлен в мост (HTTPS_PROXY)", 0),
+        ev("24.12 11:24:18", "Прокси проверены: 2 из 2 отвечают", 0), ev("24.12 11:02:13", "Мост обновлён: 0.7.0 → 0.7.1", 1), ev("24.12 09:12:05", "Claude Code направлен в мост (HTTPS_PROXY)", 0),
     ])));
     let app_row = |name: &str, state: &str, dot| AppRow { name: name.into(), state: state.into(), short: state.into(), dot, on: true };
     app.set_apps(ModelRc::new(VecModel::from(vec![
