@@ -170,13 +170,17 @@ fn on_cmd(cmd: TrayCmd) {
     }
 }
 
+/// Высота окна, под которую сделаны страницы (`win-height` в app.slint).
+const HEIGHT: f32 = 800.0;
+
 fn open() {
     let Some(w) = win() else { return };
     CAN_IMPORT.with(|c| *c.borrow_mut() = None);
     apply_theme(&w); // пока окна не было, система могла сменить тему
     fill(&w);
+    w.set_win_height(tray::fit_height(HEIGHT));
     #[cfg(target_os = "macos")]
-    { w.set_win_height(tray::fit_height(800.0)); tray::in_dock(true); }
+    tray::in_dock(true);
     let _ = w.show();
     w.window().set_minimized(false);
     #[cfg(target_os = "macos")]
@@ -188,6 +192,11 @@ fn backend(renderer: &str) -> slint::BackendSelector {
         let a = a.with_theme(title_theme());
         #[cfg(target_os = "macos")]
         let a = tray::unified_titlebar(a);
+        #[cfg(windows)]
+        let a = match tray::fit_position(900.0, HEIGHT) {
+            Some((x, y)) => a.with_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, y)),
+            None => a,
+        };
         a
     })
 }

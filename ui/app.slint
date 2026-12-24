@@ -1149,7 +1149,7 @@ component About inherits Rectangle {
 export component MainWindow inherits Window {
     title: "RustyCH";
     icon: @image-url("assets/logo.png");
-    // one fixed size: every page is laid out for it. Lower only on a small Mac screen (pages scroll)
+    // one fixed size: every page is laid out for it. Lower only on a small screen (pages scroll), see tray::fit_height
     in property <length> win-height: 800px;
     width: 900px;
     height: win-height;

@@ -4,7 +4,7 @@ use crate::winsys::wide;
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -117,6 +117,30 @@ pub fn light_taskbar() -> bool { crate::winsys::reg_u32(HKEY_CURRENT_USER, crate
 pub fn icon_size() -> i32 {
     // SAFETY: без указателей
     unsafe { windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows_sys::Win32::UI::HiDpi::GetDpiForSystem()) }
+}
+
+/// Рабочая область главного экрана (без панели задач) и его масштаб.
+// shortcut: считаем по главному экрану, а окно могут открыть и на другом; станет мешать — MonitorFromWindow
+fn work_area() -> (RECT, f32) {
+    // SAFETY: SPI_GETWORKAREA пишет RECT по указателю на живую переменную
+    unsafe {
+        let mut r = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0);
+        (r, windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0)
+    }
+}
+
+/// Высота окна под экран: на ноутбуке 1920×1080 с масштабом 150% окно в 800 не влезало, и «Настройки» уходили за край.
+/// Ниже — страницы прокручиваются. 40 — заголовок и рамка.
+pub fn fit_height(want: f32) -> f32 {
+    let (r, k) = work_area();
+    want.min((r.bottom - r.top) as f32 / k - 40.0).max(420.0)
+}
+
+/// Экран маленький — окно к верхнему краю, посередине: само оно встало бы ниже, и низ ушёл бы под панель задач.
+pub fn fit_position(width: f32, height: f32) -> Option<(i32, i32)> {
+    let (r, k) = work_area();
+    (fit_height(height) < height).then(|| ((r.left + r.right - (width * k) as i32) / 2, r.top))
 }
 
 /// Новый значок и подсказка. Старый значок уничтожается.
