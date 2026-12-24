@@ -40,6 +40,8 @@ fn main() {
     app.set_desktop_note("Claude Desktop ходит через мост на 127.0.0.1:1489, весь его трафик — через прокси.".into());
     app.set_gemini_on(true);
     app.set_gemini_note("Окна — через мост :1490, агент Antigravity и Gemini CLI — через :1488 (HTTPS_PROXY).".into());
+    app.set_agy_here(true);
+    app.set_agy_note("Не рекомендуется: меняет файл Antigravity, Google может заблокировать аккаунт.".into());
     app.set_chatgpt_on(true);
     app.set_chatgpt_note("Окно — через мост :1490, Codex — через :1488 (HTTPS_PROXY).".into());
     app.set_autostart_note("Мост стартует сразу при входе, раньше Claude, и сам поднимается, если упадёт; значок в трее — следом".into());

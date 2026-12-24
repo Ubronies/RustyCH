@@ -183,6 +183,92 @@ pub fn sync_now(on: Apps, bridge: u16) -> Result<(), String> {
     last
 }
 
+// --- Отказ Antigravity по региону. По желанию человека и с предупреждением: файл чужой, Google может забанить.
+// Прокси тут не помогает: аккаунт и адрес в разрешённой стране, а сервер всё равно присылает отказ (23.12.2026).
+
+/// Агент Antigravity, проверено на 2.42.0. Antigravity IDE не трогаем: проверить не на чем.
+fn agent() -> PathBuf { local().join(r"Programs\antigravity\resources\bin\language_server.exe") }
+
+/// Имя поля с отказом в ответе Google. Меняем в нём букву — агент поля не узнаёт и входит дальше. Длина та же:
+/// файл не сдвигается, а обратная замена возвращает его байт в байт, вместе с подписью Google.
+const REFUSAL: [(&[u8], &[u8]); 2] = [(b"ineligible_tiers", b"iceligible_tiers"), (b"ineligibleTiers", b"iceligibleTiers")];
+
+/// Размер и время файла: Antigravity обновился — отметка другая, и файл надо менять заново.
+pub type Stamp = (u64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64))
+}
+
+/// Спрятать отказ (`hide`) или вернуть. Сколько мест поменяли и сколько уже были такими.
+fn hide_refusal(data: &mut [u8], hide: bool) -> (usize, usize) {
+    let (mut new, mut same) = (0, 0);
+    for i in 0..data.len() {
+        if data[i] != b'i' { continue; }
+        for (plain, ours) in REFUSAL {
+            let (from, to) = if hide { (plain, ours) } else { (ours, plain) };
+            if data[i..].starts_with(from) { data[i..i + to.len()].copy_from_slice(to); new += 1; }
+            else if data[i..].starts_with(to) { same += 1; }
+        }
+    }
+    (new, same)
+}
+
+fn rewrite(path: &Path, hide: bool) -> Result<Stamp, String> {
+    let fail = |e: std::io::Error| format!("Файл Antigravity не изменить: {e}");
+    let mut data = std::fs::read(path).map_err(fail)?;
+    match hide_refusal(&mut data, hide) {
+        (0, 0) => return Err("В этой версии Antigravity нужного места в файле нет, ничего не изменено.".into()),
+        (0, _) => {}
+        _ => {
+            // через временный файл: обрубок вместо агента — Antigravity не запустится
+            let tmp = path.with_extension("rustych-tmp");
+            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); }).map_err(fail)?;
+        }
+    }
+    stamp(path).ok_or_else(|| "Файл Antigravity пропал".into())
+}
+
+/// Чем кончилась последняя попытка: ждём закрытия или не вышло (для какого файла и положения — чтобы не повторять).
+struct Agent { wait: bool, bad: Option<(bool, Stamp, String)> }
+static AGENT: Mutex<Agent> = Mutex::new(Agent { wait: false, bad: None });
+fn agent_state() -> std::sync::MutexGuard<'static, Agent> { AGENT.lock().unwrap_or_else(|e| e.into_inner()) }
+
+pub fn agent_installed() -> bool { agent().is_file() }
+pub fn agent_waiting() -> bool { agent_state().wait }
+pub fn agent_error() -> Option<String> { agent_state().bad.as_ref().map(|b| b.2.clone()) }
+
+/// `ours` — отметка файла после нашей правки: совпала — он изменён нами.
+fn due(on: bool, now: Option<Stamp>, ours: Option<Stamp>) -> bool { now.is_some() && on != (now == ours) }
+
+/// Надо ли менять файл агента. Дёшево: только размер и время.
+pub fn agent_due(on: bool) -> bool {
+    let now = stamp(&agent());
+    due(on, now, crate::config::load().agy_stamp) && !agent_state().bad.as_ref().is_some_and(|b| b.0 == on && Some(b.1) == now)
+}
+
+/// Довести файл агента до выключателя. Долго (250 МБ) — звать фоном. Открытый Antigravity ждём, как и с прокси.
+pub fn agent_sync(on: bool) -> Result<(), String> {
+    static ONE: Mutex<()> = Mutex::new(());
+    // уже работает — окно позовёт снова через 3 с
+    let Ok(_one) = ONE.try_lock() else { return Ok(()) };
+    if !agent_due(on) { agent_state().wait = false; return Ok(()); }
+    let open = running("Antigravity.exe", false) || running("language_server.exe", false);
+    *agent_state() = Agent { wait: open, bad: None };
+    if open { return Ok(()); }
+    let path = agent();
+    match rewrite(&path, on) {
+        Ok(s) => crate::config::update(|c| c.agy_stamp = on.then_some(s)),
+        Err(e) => {
+            if let Some(s) = stamp(&path) { agent_state().bad = Some((on, s, e.clone())); }
+            return Err(e);
+        }
+    }
+    crate::journal::add(crate::journal::Level::Info, if on { "Файл Antigravity изменён: отказ по региону он больше не замечает" } else { "Файл Antigravity снова как был" });
+    Ok(())
+}
+
 // --- Уборка за v0.5.0: тот ставил PAC моста в настройки прокси Windows. shortcut: убрать вместе с
 // gemini_saved в config, когда 0.5.0 ни у кого не останется. Запись в WinINet — как в Clod Helper (MIT).
 
@@ -332,6 +418,47 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("Local State")).unwrap(), r#"{"os_crypt":{"encrypted_key":"abc"}}"#);
         assert!(pending(gpt, &dir, None).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Отказ прячется и возвращается байт в байт; файл без нужного места не трогаем.
+    #[test]
+    fn refusal() {
+        assert!(REFUSAL.iter().all(|(a, b)| a.len() == b.len() && a != b));
+        let plain = b"\x12\x10ineligible_tiers\x18\x05 ineligibleTiers;ineligible;ineligibleReason;ineligible_tier".to_vec();
+        let mut d = plain.clone();
+        assert_eq!(hide_refusal(&mut d, true), (2, 0));
+        assert_eq!(d, b"\x12\x10iceligible_tiers\x18\x05 iceligibleTiers;ineligible;ineligibleReason;ineligible_tier");
+        assert_eq!(hide_refusal(&mut d, true), (0, 2));
+        assert_eq!(hide_refusal(&mut d, false), (2, 0));
+        assert_eq!(d, plain);
+
+        let f = std::env::temp_dir().join(format!("rustych-agent-{}.exe", std::process::id()));
+        std::fs::write(&f, &plain).unwrap();
+        assert_eq!(rewrite(&f, true).unwrap(), stamp(&f).unwrap());
+        assert!(std::fs::read(&f).unwrap().windows(15).any(|w| w == b"iceligibleTiers"));
+        rewrite(&f, false).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), plain);
+        std::fs::write(&f, b"new version").unwrap();
+        assert!(rewrite(&f, true).is_err() && std::fs::read(&f).unwrap() == b"new version");
+        assert!(!f.with_extension("rustych-tmp").exists());
+        std::fs::remove_file(&f).unwrap();
+        // на настоящем файле — руками: AGY_EXE=<копия> cargo test --release refusal
+        if let Some(p) = std::env::var_os("AGY_EXE").map(PathBuf::from) {
+            let was = std::fs::read(&p).unwrap();
+            rewrite(&p, true).unwrap();
+            std::fs::copy(&p, p.with_extension("hidden.exe")).unwrap();
+            rewrite(&p, false).unwrap();
+            assert!(std::fs::read(&p).unwrap() == was);
+        }
+    }
+
+    #[test]
+    fn agent_due_cases() {
+        let (a, b) = (Some((1, 1)), Some((1, 2)));
+        assert!(due(true, a, None) && due(true, b, a)); // включили; Antigravity обновился
+        assert!(!due(true, a, a) && due(false, a, a)); // уже изменён; выключили — вернуть
+        assert!(!due(false, a, None) && !due(false, b, a)); // не трогали; обновился сам
+        assert!(!due(true, None, None) && !due(false, None, a)); // не установлен
     }
 
     #[test]

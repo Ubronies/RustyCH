@@ -47,6 +47,12 @@ pub struct Settings {
     /// Gemini и Antigravity через прокси: прокси в их профилях и адреса Google в умном режиме (см. `apps`).
     #[serde(default)]
     pub gemini: bool,
+    /// Прятать от Antigravity отказ Google по региону (правка его файла, см. `apps::agent_sync`). Только вместе с `gemini`.
+    #[serde(default)]
+    pub agy_unlock: bool,
+    /// Файл агента Antigravity после нашей правки: размер и время.
+    #[serde(default)]
+    pub agy_stamp: Option<crate::apps::Stamp>,
     /// ChatGPT и Codex через прокси: так же, адреса OpenAI в умном режиме.
     #[serde(default)]
     pub chatgpt: bool,
@@ -71,6 +77,9 @@ fn yes() -> bool { true }
 
 impl Settings {
     pub fn apps(&self) -> Apps { Apps { gemini: self.gemini, chatgpt: self.chatgpt } }
+
+    /// Без прокси обход отказа бесполезен и только опаснее: Google увидит настоящий регион.
+    pub fn agy(&self) -> bool { self.gemini && self.agy_unlock }
 
     /// Новая установка: автозапуск включён — иначе после перезагрузки Claude без сети, пока не откроешь окно.
     pub fn fresh() -> Self { Settings { port: DEFAULT_PORT, auto_update: true, autostart: true, ..Default::default() } }

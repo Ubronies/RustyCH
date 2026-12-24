@@ -239,8 +239,14 @@ fn apps_now(gemini: bool) {
         let s = config::load();
         let sync = if gemini { crate::apps::sync_now } else { crate::apps::sync };
         if let Err(e) = sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
+        agent_now(&s);
         later(|| if let Some(w) = win() { fill(&w) });
     });
+}
+
+/// Файл агента Antigravity — под выключатель. Зовут только фоном.
+fn agent_now(s: &config::Settings) {
+    if let Err(e) = crate::apps::agent_sync(s.agy()) { journal::add(Level::Bad, e); }
 }
 
 fn start_bridge() {
@@ -437,6 +443,15 @@ fn tick() {
     if n % 5 == 1 { refresh_traffic(s.port); }
     // раз в 3 с: ждать закрытия ChatGPT можно часами, а каждая проверка перебирает процессы
     if n.is_multiple_of(3) && (crate::apps::waiting(false).is_some() || crate::apps::waiting(true).is_some()) && let Err(e) = crate::apps::sync(s.apps(), s.port) { journal::add(Level::Bad, e); }
+    // Antigravity закрыли или он обновился и вернул свой файл
+    if n.is_multiple_of(3) && crate::apps::agent_due(s.agy()) {
+        std::thread::spawn(|| {
+            let (s, was) = (config::load(), crate::apps::agent_waiting());
+            agent_now(&s);
+            // обновился и сразу открылся: без слов человек увидит только вернувшийся отказ
+            if s.agy() && !was && crate::apps::agent_waiting() { later(|| tray::toast("Закройте Antigravity", "Он обновился. Как закроется — снова уберу отказ по региону")); }
+        });
+    }
     let g = GUARD.with(|g| g.borrow().clone());
     let env_ok = ENV.with(|e| e.borrow().0);
     // прокси считаем как окно: нерасшифрованные (настройки с другого ПК) — не прокси
@@ -562,6 +577,16 @@ fn fill_with(w: &MainWindow, s: &config::Settings) {
         format!("Окна — через мост :{gport}, агент Antigravity и Gemini CLI — через :{} (HTTPS_PROXY).", s.port)
     } else {
         "Gemini CLI и агент Antigravity берут прокси из HTTPS_PROXY — включите «Claude Code через мост».".to_string()
+    }.into());
+    a.set_agy_here(crate::apps::agent_installed());
+    a.set_agy_on(s.agy());
+    a.set_agy_note(match (crate::apps::agent_waiting(), crate::apps::agent_error()) {
+        _ if !s.gemini => "Не рекомендуется. Сначала включите прокси строкой выше.".to_string(),
+        (true, _) if s.agy_unlock => "Закройте Antigravity полностью, тогда изменю его файл. Не рекомендуется.".to_string(),
+        (true, _) => "Закройте Antigravity полностью — верну его файл как был.".to_string(),
+        (_, Some(e)) if s.agy_unlock => e,
+        _ if s.agy_unlock => "Включено, но не рекомендуется: Google может заблокировать аккаунт.".to_string(),
+        _ => "Не рекомендуется: меняет файл Antigravity, Google может заблокировать аккаунт.".to_string(),
     }.into());
     let waiting = crate::apps::waiting(true);
     a.set_chatgpt_on(s.chatgpt);
@@ -1054,6 +1079,10 @@ fn wire(w: &MainWindow) {
         config::update(|s| s.gemini = on);
         link::send(Cmd::Reload);
         apps_now(true);
+    });
+    a.on_agy(|on| {
+        config::update(|s| s.agy_unlock = on);
+        apps_now(false);
     });
     a.on_chatgpt(|on| {
         config::update(|s| s.chatgpt = on);

@@ -177,10 +177,12 @@ pub fn uninstall() {
     // Открытый Gemini закрываем сами, остальных просим закрыть
     let _ = crate::apps::undo_pac();
     let _ = crate::apps::sync_now(Default::default(), port);
+    let _ = crate::apps::agent_sync(false);
     while let Some(names) = match (crate::apps::waiting(false), crate::apps::waiting(true)) { (Some(a), Some(b)) => Some(format!("{a} и {b}")), (a, b) => a.or(b) }
         && message(&format!("Закройте полностью, вместе со значком в трее: {names}. Потом нажмите ОК — RustyCH уберёт оттуда свой прокси.\n\nИначе {names} останется без сети."), MB_OKCANCEL | MB_ICONWARNING) == IDOK
     {
         let _ = crate::apps::sync(Default::default(), port);
+        let _ = crate::apps::agent_sync(false);
     }
     let _ = std::fs::remove_file(shortcut_path());
     let _ = std::fs::remove_file(uninstall_shortcut_path());

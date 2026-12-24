@@ -85,6 +85,9 @@ export global App {
     in property <bool> gemini-on;
     in property <string> gemini-note;
     in property <bool> gemini-warn;
+    in property <bool> agy-here;
+    in property <bool> agy-on;
+    in property <string> agy-note;
     in property <bool> chatgpt-on;
     in property <string> chatgpt-note;
     in property <bool> chatgpt-warn;
@@ -141,6 +144,7 @@ export global App {
     callback env(bool);
     callback set-mode(int);
     callback gemini(bool);
+    callback agy(bool);
     callback chatgpt(bool);
     callback scan-tools();
     callback wipe();
@@ -716,7 +720,7 @@ component Proxies inherits VerticalLayout {
 
 component Protection inherits VerticalLayout {
     property <bool> details; // «Что меняется в системе» is open: it takes the place of the leak results
-    spacing: 14px;
+    spacing: 10px; // the leak results and every switch fit the window without a scroll bar
     alignment: start;
     Section { title: "Защита"; note: "Чтобы Claude не мог выйти в сеть мимо прокси ни из Desktop, ни из терминала, ни из браузера."; }
     Card {
@@ -801,6 +805,15 @@ component Protection inherits VerticalLayout {
                 sub-color: App.gemini-warn ? Theme.orange : Theme.secondary;
                 dot: App.gemini-on ? (App.gemini-warn ? 1 : 0) : -1;
                 VerticalLayout { alignment: center; Toggle { label: "Gemini и Antigravity через прокси"; on: App.gemini-on; controlled: true; toggled(v) => { App.gemini(v); } } }
+            }
+            if App.agy-here: Rectangle { height: 1px; background: Theme.separator; }
+            if App.agy-here: Row {
+                glyph: "\u{E785}";
+                title: "Обходить отказ Antigravity по региону";
+                sub: App.agy-note;
+                sub-color: Theme.red;
+                dot: App.agy-on ? 1 : -1;
+                VerticalLayout { alignment: center; Toggle { label: "Обходить отказ Antigravity по региону. " + App.agy-note; on: App.agy-on; enabled: App.gemini-on; controlled: true; toggled(v) => { App.agy(v); } } }
             }
             Rectangle { height: 1px; background: Theme.separator; }
             Row {
